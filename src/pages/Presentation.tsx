@@ -81,22 +81,25 @@ const Presentation = () => {
   const { state, dispatch } = useData();
 
   const classes = useMemo(
-    () => state.classes.filter(c => !c.isDeleted),
-    [state.classes]
+    () =>
+      state.classes.filter(
+        c => !c.isDeleted && (!state.currentYearId || c.academicYearId === state.currentYearId)
+      ),
+    [state.classes, state.currentYearId]
   );
 
-  const [selectedClassId, setSelectedClassId] = useState<string>(
-    () => state.currentClassId || classes[0]?.id || ''
-  );
-  const [selectedQuarter, setSelectedQuarter] = useState<Quarter>(
-    () => state.currentQuarter || 1
-  );
+  const selectedClassId =
+    state.currentClassId && classes.some(c => c.id === state.currentClassId)
+      ? state.currentClassId
+      : classes[0]?.id || '';
+
+  const selectedQuarter: Quarter = state.currentQuarter || 1;
 
   useEffect(() => {
-    if (!classes.some(c => c.id === selectedClassId)) {
-      setSelectedClassId(classes[0]?.id || '');
+    if (classes.length > 0 && !classes.some(c => c.id === state.currentClassId)) {
+      dispatch({ type: 'SET_CURRENT_CLASS', payload: classes[0].id });
     }
-  }, [classes, selectedClassId]);
+  }, [classes, state.currentClassId, dispatch]);
 
   // View & UI Controls
   const [isEditing, setIsEditing] = useState(true);
@@ -953,7 +956,7 @@ const Presentation = () => {
             <select
               value={activeClass.id}
               onChange={e => {
-                setSelectedClassId(e.target.value);
+                dispatch({ type: 'SET_CURRENT_CLASS', payload: e.target.value || null });
                 setGroupFilter('ALL');
               }}
               className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -976,7 +979,7 @@ const Presentation = () => {
                   key={q}
                   type="button"
                   onClick={() => {
-                    setSelectedQuarter(q);
+                    dispatch({ type: 'SET_CURRENT_QUARTER', payload: q });
                     setGroupFilter('ALL');
                   }}
                   className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
