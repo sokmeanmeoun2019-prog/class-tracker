@@ -71,6 +71,12 @@ const parseOptionalScore = (raw: unknown): number | undefined => {
   return Number.isFinite(num) ? num : undefined;
 };
 
+const formatGroupLabel = (grp: string): string => {
+  const trimmed = grp.trim();
+  if (!trimmed) return '';
+  return /^group\b/i.test(trimmed) ? trimmed : `Group ${trimmed}`;
+};
+
 const Presentation = () => {
   const { state, dispatch } = useData();
 
@@ -117,6 +123,7 @@ const Presentation = () => {
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const loadedSheetKeyRef = useRef<string>('');
 
   const activeClass = useMemo(
     () => classes.find(c => c.id === selectedClassId) || classes[0],
@@ -160,14 +167,20 @@ const Presentation = () => {
     return map;
   }, [state.presentationRecords, activeClass, selectedQuarter]);
 
-  // Sync draft state when class or quarter switches
+  // Sync draft state only on sheet change or clean remote load (preserve active user edits/selections)
   useEffect(() => {
-    setDraftRecords(storedRecordsMap);
-    setDraftInfo(storedInfo);
-    setHasUnsavedChanges(false);
-    setActiveRubricStudentId(null);
-    setSelectedStudentIdsForGroup([]);
-  }, [sheetInfoId, storedRecordsMap, storedInfo]);
+    if (loadedSheetKeyRef.current !== sheetInfoId) {
+      loadedSheetKeyRef.current = sheetInfoId;
+      setDraftRecords(storedRecordsMap);
+      setDraftInfo(storedInfo);
+      setHasUnsavedChanges(false);
+      setActiveRubricStudentId(null);
+      setSelectedStudentIdsForGroup([]);
+    } else if (!hasUnsavedChanges) {
+      setDraftRecords(storedRecordsMap);
+      setDraftInfo(storedInfo);
+    }
+  }, [sheetInfoId, storedRecordsMap, storedInfo, hasUnsavedChanges]);
 
   const activeInfo = draftInfo || storedInfo;
   const presentationMode = activeInfo.presentationMode || 'group';
@@ -434,6 +447,8 @@ const Presentation = () => {
     patch: {
       pptPresentation?: number;
       teamwork?: number;
+      clearPpt?: boolean;
+      clearTeamwork?: boolean;
       subScoresPatch?: Partial<PresentationSubScores>;
     }
   ) => {
@@ -453,12 +468,16 @@ const Presentation = () => {
         next[m.id] = {
           ...buildRecord(m.id, {}),
           ...cur,
-          ...(patch.pptPresentation !== undefined
-            ? { pptPresentation: clampScore(patch.pptPresentation, CRITERION_MAX_MAP.pptPresentation) }
-            : {}),
-          ...(patch.teamwork !== undefined
-            ? { teamwork: clampScore(patch.teamwork, CRITERION_MAX_MAP.teamwork) }
-            : {}),
+          ...(patch.clearPpt
+            ? { pptPresentation: undefined }
+            : patch.pptPresentation !== undefined
+              ? { pptPresentation: clampScore(patch.pptPresentation, CRITERION_MAX_MAP.pptPresentation) }
+              : {}),
+          ...(patch.clearTeamwork
+            ? { teamwork: undefined }
+            : patch.teamwork !== undefined
+              ? { teamwork: clampScore(patch.teamwork, CRITERION_MAX_MAP.teamwork) }
+              : {}),
           subScores: mergedSub
         };
       });
@@ -478,40 +497,108 @@ const Presentation = () => {
     setNewGroupName('');
   };
 
-  const handleAssignSelectedToGroup = () => {
-    const grp = targetAssignGroup.trim();
+  const handleRemoveGroup = (grp: string) => {
+    const nextRecords: Record<string, PresentationRecord> = { ...draftRecords };
+    let recordsChanged = false;
+    rosterStudents.forEach(s => {
+      const cur = nextRecords[s.id];
+      if ((cur?.group?.trim() || '') === grp) {
+        nextRecords[s.id] = {
+          ...cur,
+          group: undefined
+        };
+        recordsChanged = true;
+      }
+    });
+
+    const nextGroups = (activeInfo.groups || []).filter(g => g !== grp);
+    const nextInfo: PresentationSheetInfo = {
+      ...activeInfo,
+      groups: nextGroups
+    };
+
+    if (recordsChanged) {
+      setDraftRecords(nextRecords);
+    }
+    setDraftInfo(nextInfo);
+    if (targetAssignGroup === grp) {
+      setTargetAssignGroup(nextGroups[0] || '');
+    }
+    commitAllDrafts(nextRecords, nextInfo);
+  };
+
+  const handleAssignSelectedToGroup = (closeAfter = false) => {
+    const grp = (targetAssignGroup || newGroupName).trim();
     if (!grp || selectedStudentIdsForGroup.length === 0) return;
 
     // Copy any existing shared group scores from the first existing member of that group
     const existingMember = rosterStudents.find(
-      s => (draftRecords[s.id]?.group?.trim() || '') === grp
+      s =>
+        !selectedStudentIdsForGroup.includes(s.id) &&
+        (draftRecords[s.id]?.group?.trim() || '') === grp
     );
     const existingGroupRec = existingMember ? draftRecords[existingMember.id] : undefined;
 
-    setDraftRecords(prev => {
-      const next = { ...prev };
-      selectedStudentIdsForGroup.forEach(sid => {
-        const cur = next[sid];
-        next[sid] = {
-          ...buildRecord(sid, {}),
-          ...cur,
-          group: grp,
-          ...(presentationMode === 'group' && existingGroupRec
-            ? {
-                pptPresentation: cur?.pptPresentation ?? existingGroupRec.pptPresentation,
-                teamwork: cur?.teamwork ?? existingGroupRec.teamwork
-              }
-            : {})
-        };
-      });
-      return next;
+    const nextRecords: Record<string, PresentationRecord> = { ...draftRecords };
+    selectedStudentIdsForGroup.forEach(sid => {
+      const cur = nextRecords[sid];
+      nextRecords[sid] = {
+        ...buildRecord(sid, {}),
+        ...cur,
+        group: grp,
+        ...(presentationMode === 'group' && existingGroupRec
+          ? {
+              pptPresentation: cur?.pptPresentation ?? existingGroupRec.pptPresentation,
+              teamwork: cur?.teamwork ?? existingGroupRec.teamwork
+            }
+          : {})
+      };
     });
 
-    if (!(activeInfo.groups || []).includes(grp)) {
-      updateDraftInfo({ groups: [...(activeInfo.groups || []), grp] });
-    }
+    const existingGroups = activeInfo.groups || [];
+    const nextGroups = existingGroups.includes(grp) ? existingGroups : [...existingGroups, grp];
+    const nextInfo: PresentationSheetInfo = {
+      ...activeInfo,
+      groups: nextGroups
+    };
+
+    setDraftRecords(nextRecords);
+    setDraftInfo(nextInfo);
+    setTargetAssignGroup(grp);
+    if (newGroupName.trim() === grp) setNewGroupName('');
     setSelectedStudentIdsForGroup([]);
-    setHasUnsavedChanges(true);
+    commitAllDrafts(nextRecords, nextInfo);
+
+    if (closeAfter) {
+      setShowGroupManager(false);
+    }
+  };
+
+  const handleDoneGroupManager = () => {
+    const grp = (targetAssignGroup || newGroupName).trim();
+    if (selectedStudentIdsForGroup.length > 0 && grp) {
+      handleAssignSelectedToGroup(true);
+      return;
+    }
+
+    if (newGroupName.trim()) {
+      const trimmed = newGroupName.trim();
+      const existingGroups = activeInfo.groups || [];
+      const nextInfo: PresentationSheetInfo = {
+        ...activeInfo,
+        groups: existingGroups.includes(trimmed) ? existingGroups : [...existingGroups, trimmed]
+      };
+      setDraftInfo(nextInfo);
+      setNewGroupName('');
+      commitAllDrafts(draftRecords, nextInfo);
+      setShowGroupManager(false);
+      return;
+    }
+
+    if (hasUnsavedChanges) {
+      commitAllDrafts(draftRecords, activeInfo);
+    }
+    setShowGroupManager(false);
   };
 
   const handleExport = () => {
@@ -1167,7 +1254,7 @@ const Presentation = () => {
               <option value="ALL">All Groups ({allGroups.length})</option>
               {allGroups.map(g => (
                 <option key={g} value={g}>
-                  Group {g}
+                  {formatGroupLabel(g)}
                 </option>
               ))}
               <option value="UNASSIGNED">Unassigned</option>
@@ -1536,6 +1623,12 @@ const Presentation = () => {
                       type="text"
                       value={newGroupName}
                       onChange={e => setNewGroupName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleCreateGroup();
+                        }
+                      }}
                       placeholder={`e.g. ${allGroups.length + 1} or Group A`}
                       className="flex-1 px-3 py-1.5 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
@@ -1563,14 +1656,14 @@ const Presentation = () => {
                       <option value="">Select target group...</option>
                       {allGroups.map(g => (
                         <option key={g} value={g}>
-                          Group {g}
+                          {formatGroupLabel(g)}
                         </option>
                       ))}
                     </select>
                     <button
                       type="button"
-                      disabled={!targetAssignGroup || selectedStudentIdsForGroup.length === 0}
-                      onClick={handleAssignSelectedToGroup}
+                      disabled={!(targetAssignGroup || newGroupName.trim()) || selectedStudentIdsForGroup.length === 0}
+                      onClick={() => handleAssignSelectedToGroup(false)}
                       className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-40"
                     >
                       Assign
@@ -1603,18 +1696,28 @@ const Presentation = () => {
                           key={grp}
                           className="border border-blue-200 bg-blue-50/30 rounded-xl p-3.5 space-y-2.5"
                         >
-                          <div className="flex items-center justify-between">
-                            <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
                               <span className="font-bold text-sm text-slate-900">
-                                Group {grp}
+                                {formatGroupLabel(grp)}
                               </span>
                               <span className="ml-2 text-xs text-slate-500">
                                 ({members.length} member{members.length === 1 ? '' : 's'})
                               </span>
                             </div>
-                            <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 text-xs font-bold">
-                              Group Score: {formatScoreNumber(groupTotal)} / 40
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 text-xs font-bold">
+                                Group Score: {formatScoreNumber(groupTotal)} / 40
+                              </span>
+                              <button
+                                type="button"
+                                title={`Remove ${formatGroupLabel(grp)}`}
+                                onClick={() => handleRemoveGroup(grp)}
+                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
 
                           <div className="text-xs text-slate-600 line-clamp-2">
@@ -1637,7 +1740,10 @@ const Presentation = () => {
                                   value={sample?.pptPresentation ?? ''}
                                   onChange={e => {
                                     const raw = e.target.value;
-                                    if (raw === '') return;
+                                    if (raw === '') {
+                                      handleApplyGroupScores(grp, { clearPpt: true });
+                                      return;
+                                    }
                                     const val = Math.min(25, Math.max(0, Number(raw) || 0));
                                     handleApplyGroupScores(grp, { pptPresentation: val });
                                   }}
@@ -1656,7 +1762,10 @@ const Presentation = () => {
                                   value={sample?.teamwork ?? ''}
                                   onChange={e => {
                                     const raw = e.target.value;
-                                    if (raw === '') return;
+                                    if (raw === '') {
+                                      handleApplyGroupScores(grp, { clearTeamwork: true });
+                                      return;
+                                    }
                                     const val = Math.min(15, Math.max(0, Number(raw) || 0));
                                     handleApplyGroupScores(grp, { teamwork: val });
                                   }}
@@ -1708,7 +1817,7 @@ const Presentation = () => {
                           </span>
                         </div>
                         <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                          {grp ? `Grp ${grp}` : 'Unassigned'}
+                          {grp ? formatGroupLabel(grp) : 'Unassigned'}
                         </span>
                       </label>
                     );
@@ -1720,10 +1829,12 @@ const Presentation = () => {
             <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setShowGroupManager(false)}
+                onClick={handleDoneGroupManager}
                 className="px-4 py-2 bg-slate-800 text-white rounded-lg text-sm font-semibold hover:bg-slate-900"
               >
-                Done
+                {selectedStudentIdsForGroup.length > 0 && (targetAssignGroup || newGroupName.trim())
+                  ? `Assign (${selectedStudentIdsForGroup.length}) & Done`
+                  : 'Done'}
               </button>
             </div>
           </div>
