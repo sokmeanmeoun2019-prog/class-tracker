@@ -351,12 +351,23 @@ const Presentation = () => {
     window.setTimeout(() => setStatusBanner(null), 3000);
   };
 
+  const stampAutoSaved = () => {
+    setHasUnsavedChanges(false);
+    setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  };
+
   const updateDraftInfo = (patch: Partial<PresentationSheetInfo>) => {
-    setDraftInfo(prev => ({
-      ...(prev || storedInfo),
-      ...patch
-    }));
-    setHasUnsavedChanges(true);
+    if (!activeClass) return;
+    const nextInfo: PresentationSheetInfo = {
+      ...(draftInfo || storedInfo),
+      ...patch,
+      id: `${activeClass.id}-${selectedQuarter}`,
+      classId: activeClass.id,
+      quarter: selectedQuarter
+    };
+    setDraftInfo(nextInfo);
+    dispatch({ type: 'UPDATE_PRESENTATION_INFO', payload: nextInfo });
+    stampAutoSaved();
   };
 
   const handleCriterionScoreChange = (
@@ -381,50 +392,53 @@ const Presentation = () => {
       }
     }
 
-    setDraftRecords(prev => {
-      const next = { ...prev };
-      const current = next[studentId];
-      // Clear criterion's sub-scores if user directly overrides criterion cell
-      const nextSubScores = current?.subScores ? { ...current.subScores } : undefined;
-      if (nextSubScores && criterionDef) {
-        criterionDef.subCriteria.forEach(sc => {
-          delete nextSubScores[sc.key];
-        });
-      }
+    const next = { ...draftRecords };
+    const current = next[studentId];
+    // Clear criterion's sub-scores if user directly overrides criterion cell
+    const nextSubScores = current?.subScores ? { ...current.subScores } : undefined;
+    if (nextSubScores && criterionDef) {
+      criterionDef.subCriteria.forEach(sc => {
+        delete nextSubScores[sc.key];
+      });
+    }
 
-      const updatedPrimary = {
-        ...buildRecord(studentId, {}),
-        ...current,
-        [field]: nextVal,
-        subScores: nextSubScores
-      };
-      next[studentId] = updatedPrimary;
+    const updatedPrimary: PresentationRecord = {
+      ...buildRecord(studentId, {}),
+      ...current,
+      [field]: nextVal,
+      subScores: nextSubScores
+    };
+    next[studentId] = updatedPrimary;
 
-      const grp = updatedPrimary.group?.trim() || '';
-      const isGroupCriterion = field === 'pptPresentation' || field === 'teamwork';
-      if (presentationMode === 'group' && syncGroupScores && grp && isGroupCriterion) {
-        rosterStudents.forEach(s => {
-          if (s.id === studentId) return;
-          const mate = next[s.id];
-          if ((mate?.group?.trim() || '') === grp) {
-            const mateSub = mate?.subScores ? { ...mate.subScores } : undefined;
-            if (mateSub && criterionDef) {
-              criterionDef.subCriteria.forEach(sc => {
-                delete mateSub[sc.key];
-              });
-            }
-            next[s.id] = {
-              ...buildRecord(s.id, {}),
-              ...mate,
-              [field]: nextVal,
-              subScores: mateSub
-            };
+    const changedRecords: PresentationRecord[] = [updatedPrimary];
+    const grp = updatedPrimary.group?.trim() || '';
+    const isGroupCriterion = field === 'pptPresentation' || field === 'teamwork';
+    if (presentationMode === 'group' && syncGroupScores && grp && isGroupCriterion) {
+      rosterStudents.forEach(s => {
+        if (s.id === studentId) return;
+        const mate = next[s.id];
+        if ((mate?.group?.trim() || '') === grp) {
+          const mateSub = mate?.subScores ? { ...mate.subScores } : undefined;
+          if (mateSub && criterionDef) {
+            criterionDef.subCriteria.forEach(sc => {
+              delete mateSub[sc.key];
+            });
           }
-        });
-      }
-      return next;
-    });
-    setHasUnsavedChanges(true);
+          const updatedMate: PresentationRecord = {
+            ...buildRecord(s.id, {}),
+            ...mate,
+            [field]: nextVal,
+            subScores: mateSub
+          };
+          next[s.id] = updatedMate;
+          changedRecords.push(updatedMate);
+        }
+      });
+    }
+
+    setDraftRecords(next);
+    dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: changedRecords });
+    stampAutoSaved();
   };
 
   const handleGroupOrQuestionsChange = (
@@ -432,17 +446,18 @@ const Presentation = () => {
     field: 'group' | 'questions',
     value: string
   ) => {
-    setDraftRecords(prev => {
-      const next = { ...prev };
-      const current = next[studentId];
-      next[studentId] = {
-        ...buildRecord(studentId, {}),
-        ...current,
-        [field]: value || undefined
-      };
-      return next;
-    });
-    setHasUnsavedChanges(true);
+    const current = draftRecords[studentId];
+    const updatedRecord: PresentationRecord = {
+      ...buildRecord(studentId, {}),
+      ...current,
+      [field]: value || undefined
+    };
+    setDraftRecords(prev => ({
+      ...prev,
+      [studentId]: updatedRecord
+    }));
+    dispatch({ type: 'UPDATE_PRESENTATION_RECORD', payload: updatedRecord });
+    stampAutoSaved();
   };
 
   const handleApplyGroupScores = (
@@ -460,33 +475,36 @@ const Presentation = () => {
     );
     if (members.length === 0) return;
 
-    setDraftRecords(prev => {
-      const next = { ...prev };
-      members.forEach(m => {
-        const cur = next[m.id];
-        const mergedSub: PresentationSubScores = {
-          ...(cur?.subScores || {}),
-          ...(patch.subScoresPatch || {})
-        };
-        next[m.id] = {
-          ...buildRecord(m.id, {}),
-          ...cur,
-          ...(patch.clearPpt
-            ? { pptPresentation: undefined }
-            : patch.pptPresentation !== undefined
-              ? { pptPresentation: clampScore(patch.pptPresentation, CRITERION_MAX_MAP.pptPresentation) }
-              : {}),
-          ...(patch.clearTeamwork
-            ? { teamwork: undefined }
-            : patch.teamwork !== undefined
-              ? { teamwork: clampScore(patch.teamwork, CRITERION_MAX_MAP.teamwork) }
-              : {}),
-          subScores: mergedSub
-        };
-      });
-      return next;
+    const next = { ...draftRecords };
+    const changedRecords: PresentationRecord[] = [];
+    members.forEach(m => {
+      const cur = next[m.id];
+      const mergedSub: PresentationSubScores = {
+        ...(cur?.subScores || {}),
+        ...(patch.subScoresPatch || {})
+      };
+      const updatedMember: PresentationRecord = {
+        ...buildRecord(m.id, {}),
+        ...cur,
+        ...(patch.clearPpt
+          ? { pptPresentation: undefined }
+          : patch.pptPresentation !== undefined
+            ? { pptPresentation: clampScore(patch.pptPresentation, CRITERION_MAX_MAP.pptPresentation) }
+            : {}),
+        ...(patch.clearTeamwork
+          ? { teamwork: undefined }
+          : patch.teamwork !== undefined
+            ? { teamwork: clampScore(patch.teamwork, CRITERION_MAX_MAP.teamwork) }
+            : {}),
+        subScores: mergedSub
+      };
+      next[m.id] = updatedMember;
+      changedRecords.push(updatedMember);
     });
-    setHasUnsavedChanges(true);
+
+    setDraftRecords(next);
+    dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: changedRecords });
+    stampAutoSaved();
   };
 
   const handleCreateGroup = () => {
@@ -809,15 +827,15 @@ const Presentation = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-bold text-slate-900">Presentation Assessment</h1>
-              {lastSavedAt && !hasUnsavedChanges && (
+              {lastSavedAt && !hasUnsavedChanges ? (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Saved {lastSavedAt}
+                  Auto-saved {lastSavedAt}
                 </span>
-              )}
-              {hasUnsavedChanges && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                  Unsaved Changes
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  Auto-save enabled
                 </span>
               )}
             </div>
@@ -1533,7 +1551,7 @@ const Presentation = () => {
           <div className="inline-flex items-center gap-1.5">
             <Info className="w-3.5 h-3.5 text-slate-400" />
             <span>
-              Click <strong>Rubric</strong> on any student to score all 16 sub-criteria and record Q&amp;A notes, then click <strong>Save</strong>.
+              All scores, group assignments, and notes auto-save as you enter them. Click <strong>Rubric</strong> on any student for all 16 sub-criteria and Q&amp;A notes.
             </span>
           </div>
           <span>
@@ -1553,37 +1571,39 @@ const Presentation = () => {
           allGroups={allGroups}
           onClose={() => setActiveRubricStudentId(null)}
           onApply={(updatedRec, syncGroup) => {
-            setDraftRecords(prev => {
-              const next = { ...prev, [activeRubricStudent.id]: updatedRec };
-              const grp = updatedRec.group?.trim() || '';
-              if (syncGroup && grp) {
-                rosterStudents.forEach(s => {
-                  if (s.id === activeRubricStudent.id) return;
-                  const mate = next[s.id];
-                  if ((mate?.group?.trim() || '') === grp) {
-                    const mergedSub: PresentationSubScores = {
-                      ...(mate?.subScores || {}),
-                      contentAccuracy: updatedRec.subScores?.contentAccuracy,
-                      organization: updatedRec.subScores?.organization,
-                      visualDesign: updatedRec.subScores?.visualDesign,
-                      creativity: updatedRec.subScores?.creativity,
-                      equalParticipation: updatedRec.subScores?.equalParticipation,
-                      cooperation: updatedRec.subScores?.cooperation,
-                      groupCoordination: updatedRec.subScores?.groupCoordination
-                    };
-                    next[s.id] = {
-                      ...buildRecord(s.id, {}),
-                      ...mate,
-                      pptPresentation: updatedRec.pptPresentation,
-                      teamwork: updatedRec.teamwork,
-                      subScores: mergedSub
-                    };
-                  }
-                });
-              }
-              return next;
-            });
-            setHasUnsavedChanges(true);
+            const next = { ...draftRecords, [activeRubricStudent.id]: updatedRec };
+            const changedRecords: PresentationRecord[] = [updatedRec];
+            const grp = updatedRec.group?.trim() || '';
+            if (syncGroup && grp) {
+              rosterStudents.forEach(s => {
+                if (s.id === activeRubricStudent.id) return;
+                const mate = next[s.id];
+                if ((mate?.group?.trim() || '') === grp) {
+                  const mergedSub: PresentationSubScores = {
+                    ...(mate?.subScores || {}),
+                    contentAccuracy: updatedRec.subScores?.contentAccuracy,
+                    organization: updatedRec.subScores?.organization,
+                    visualDesign: updatedRec.subScores?.visualDesign,
+                    creativity: updatedRec.subScores?.creativity,
+                    equalParticipation: updatedRec.subScores?.equalParticipation,
+                    cooperation: updatedRec.subScores?.cooperation,
+                    groupCoordination: updatedRec.subScores?.groupCoordination
+                  };
+                  const updatedMate: PresentationRecord = {
+                    ...buildRecord(s.id, {}),
+                    ...mate,
+                    pptPresentation: updatedRec.pptPresentation,
+                    teamwork: updatedRec.teamwork,
+                    subScores: mergedSub
+                  };
+                  next[s.id] = updatedMate;
+                  changedRecords.push(updatedMate);
+                }
+              });
+            }
+            setDraftRecords(next);
+            dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: changedRecords });
+            stampAutoSaved();
             setActiveRubricStudentId(null);
           }}
         />
