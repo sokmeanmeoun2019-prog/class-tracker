@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { Student, ParticipationRecord, Class, Quarter, GradingSettings, ScoreRecord, QuarterSheetInfo } from '../types';
+import { Student, ParticipationRecord, Class, Quarter, GradingSettings, ScoreRecord, QuarterSheetInfo, PresentationRecord, PresentationSheetInfo } from '../types';
 import { 
   getStudentQuarterTotal, 
   getStudentSemesterTotal, 
@@ -1653,4 +1653,274 @@ export const parseExcelStudents = async (file: File): Promise<any[]> => {
     reader.onerror = (err) => reject(err);
     reader.readAsBinaryString(file);
   });
+};
+
+const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="6">
+    <font>
+      <sz val="11"/>
+      <color rgb="FF111827"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+    <font>
+      <b/>
+      <sz val="14"/>
+      <color rgb="FFFFFFFF"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+    <font>
+      <b/>
+      <sz val="11"/>
+      <color rgb="FF111827"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+    <font>
+      <b/>
+      <sz val="11"/>
+      <color rgb="FF3730A3"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+    <font>
+      <b/>
+      <sz val="11"/>
+      <color rgb="FF1E293B"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+    <font>
+      <sz val="11"/>
+      <color rgb="FF1F2937"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
+  </fonts>
+  <fills count="6">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1E293B"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF3F4F6"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="3">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FF94A3B8"/></left>
+      <right style="thin"><color rgb="FF94A3B8"/></right>
+      <top style="thin"><color rgb="FF94A3B8"/></top>
+      <bottom style="thin"><color rgb="FF94A3B8"/></bottom>
+      <diagonal/>
+    </border>
+    <border>
+      <left style="thin"><color rgb="FF64748B"/></left>
+      <right style="thin"><color rgb="FF64748B"/></right>
+      <top style="thin"><color rgb="FF64748B"/></top>
+      <bottom style="medium"><color rgb="FF475569"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+  </cellStyleXfs>
+  <cellXfs count="13">
+    <!-- 0: Default -->
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <!-- 1: Title Banner (#1E293B white bold 14pt) -->
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center" wrapText="1"/>
+    </xf>
+    <!-- 2: Column Header (#E2E8F0 dark bold) -->
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center" wrapText="1"/>
+    </xf>
+    <!-- 3: White Row Center -->
+    <xf numFmtId="0" fontId="0" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 4: White Row Left (Name) -->
+    <xf numFmtId="0" fontId="0" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="center" wrapText="1"/>
+    </xf>
+    <!-- 5: White Row Score Total -->
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 6: White Row Questions (Wrap Top-Left) -->
+    <xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="top" wrapText="1"/>
+    </xf>
+    <!-- 7: Gray Row Center -->
+    <xf numFmtId="0" fontId="0" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 8: Gray Row Left (Name) -->
+    <xf numFmtId="0" fontId="0" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="center" wrapText="1"/>
+    </xf>
+    <!-- 9: Gray Row Score Total -->
+    <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 10: Gray Row Questions (Wrap Top-Left) -->
+    <xf numFmtId="0" fontId="5" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="top" wrapText="1"/>
+    </xf>
+    <!-- 11: Metadata Label -->
+    <xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="center"/>
+    </xf>
+    <!-- 12: Metadata Value -->
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">
+      <alignment horizontal="left" vertical="center"/>
+    </xf>
+  </cellXfs>
+</styleSheet>`;
+
+/**
+ * Exports Presentation Evaluation assessment matching the exact structure and layout
+ * of the reference Excel workbook (title row, 9 columns, live SUM formula, wrapped questions,
+ * zebra striping, and footer metadata).
+ */
+export const exportPresentationEvaluation = (params: {
+  students: (Student & { displayNum: number })[];
+  records: PresentationRecord[];
+  classObj: Class;
+  quarter: Quarter;
+  info?: PresentationSheetInfo;
+}) => {
+  const { students, records, classObj, quarter, info } = params;
+  const cleanClassName = classObj.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `${cleanClassName}_Q${quarter}_Presentation_Evaluation.xlsx`;
+
+  const academicYear = info?.academicYear?.trim() || `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
+  const titleText = info?.title?.trim() || `Presentation Evaluation for ${classObj.name} (${academicYear})`;
+
+  const colWidths = [
+    { min: 1, max: 1, width: 6 },   // No.
+    { min: 2, max: 2, width: 26 },  // Student's name
+    { min: 3, max: 3, width: 9 },   // Group
+    { min: 4, max: 4, width: 17 },  // PPT Presentation
+    { min: 5, max: 5, width: 22 },  // Presentation Duration
+    { min: 6, max: 6, width: 13 },  // Teamwork
+    { min: 7, max: 7, width: 12 },  // Answers
+    { min: 8, max: 8, width: 12 },  // Scores
+    { min: 9, max: 9, width: 58 },  // Questions
+  ];
+
+  const colsXml = colWidths
+    .map(c => `    <col min="${c.min}" max="${c.max}" width="${c.width}" customWidth="1"/>`)
+    .join('\n');
+
+  const rowsXml: string[] = [];
+
+  // Row 1: Merged Title Banner (A1:I1)
+  const titleCells = Array.from({ length: 9 }, (_, i) =>
+    renderCell(`${colName(i)}1`, i === 0 ? titleText : '', 1)
+  ).join('');
+  rowsXml.push(`    <row r="1" ht="30" customHeight="1">${titleCells}</row>`);
+
+  // Row 2: Column Headers
+  const headers = [
+    'No.',
+    "Student's name",
+    'Group',
+    'PPT Presentation',
+    'Presentation Duration',
+    'Teamwork',
+    'Answers',
+    'Scores',
+    'Questions'
+  ];
+  const headerCells = headers.map((h, i) => renderCell(`${colName(i)}2`, h, 2)).join('');
+  rowsXml.push(`    <row r="2" ht="28" customHeight="1">${headerCells}</row>`);
+
+  // Row 3+: Student Rows
+  students.forEach((student, idx) => {
+    const excelRow = idx + 3;
+    const isGray = idx % 2 === 1;
+    const cStyle = isGray ? 7 : 3;
+    const lStyle = isGray ? 8 : 4;
+    const sStyle = isGray ? 9 : 5;
+    const qStyle = isGray ? 10 : 6;
+
+    const rec = records.find(
+      r => r.studentId === student.id && r.classId === classObj.id && r.quarter === quarter
+    );
+
+    const ppt = typeof rec?.pptPresentation === 'number' ? rec.pptPresentation : undefined;
+    const dur = typeof rec?.duration === 'number' ? rec.duration : undefined;
+    const tmw = typeof rec?.teamwork === 'number' ? rec.teamwork : undefined;
+    const ans = typeof rec?.answers === 'number' ? rec.answers : undefined;
+    const total = (ppt ?? 0) + (dur ?? 0) + (tmw ?? 0) + (ans ?? 0);
+    const questionsText = rec?.questions || '';
+
+    // Estimate row height for wrapped multi-line Questions
+    const lines = questionsText
+      ? questionsText.split(/\r?\n/).reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / 52)), 0)
+      : 1;
+    const rowHeight = Math.max(22, lines * 16 + 6);
+
+    const scoreFormulaCell = `<c r="H${excelRow}" s="${sStyle}" t="n"><f>SUM(D${excelRow}:G${excelRow})</f><v>${total}</v></c>`;
+
+    const cells = [
+      renderCell(`A${excelRow}`, student.displayNum, cStyle),
+      renderCell(`B${excelRow}`, student.name, lStyle),
+      renderCell(`C${excelRow}`, rec?.group ?? '', cStyle),
+      renderCell(`D${excelRow}`, ppt, cStyle),
+      renderCell(`E${excelRow}`, dur, cStyle),
+      renderCell(`F${excelRow}`, tmw, cStyle),
+      renderCell(`G${excelRow}`, ans, cStyle),
+      scoreFormulaCell,
+      renderCell(`I${excelRow}`, questionsText, qStyle)
+    ].join('');
+
+    rowsXml.push(`    <row r="${excelRow}" ht="${rowHeight}" customHeight="1">${cells}</row>`);
+  });
+
+  // Footer Metadata Block (after 1 blank row)
+  const metaStart = students.length + 4;
+  const metaRows: [string, string][] = [
+    ['Campus:', info?.campus || ''],
+    ['Academic Year:', info?.academicYear || academicYear],
+    ["Teacher's name:", info?.teacherName || ''],
+    ['Subject:', info?.subject || '']
+  ];
+
+  metaRows.forEach(([label, val], idx) => {
+    const r = metaStart + idx;
+    rowsXml.push(
+      `    <row r="${r}" ht="20" customHeight="1">${renderCell(`B${r}`, label, 11)}${renderCell(`C${r}`, val, 12)}</row>`
+    );
+  });
+
+  const worksheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView workbookViewId="0">
+      <pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <sheetFormatPr defaultRowHeight="22"/>
+  <cols>
+${colsXml}
+  </cols>
+  <sheetData>
+${rowsXml.join('\n')}
+  </sheetData>
+  <mergeCells count="1">
+    <mergeCell ref="A1:I1"/>
+  </mergeCells>
+  <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
+</worksheet>`;
+
+  const zipBuffer = buildMultiSheetExcelArchive(
+    [{ name: `Q${quarter} Presentation`, xml: worksheetXml }],
+    PRESENTATION_STYLES_XML
+  );
+  downloadExcelBlob(zipBuffer, filename);
 };

@@ -17,6 +17,7 @@ import StudentProfile from './pages/StudentProfile';
 import RecentlyDeleted from './pages/RecentlyDeleted';
 import ScoreList from './pages/ScoreList';
 import QuarterScoreLists from './pages/QuarterScoreLists';
+import Presentation from './pages/Presentation';
 import PTCDashboard from './pages/PTCDashboard';
 import PTCStudentReport from './pages/PTCStudentReport';
 import SemesterExam from './pages/SemesterExam';
@@ -81,6 +82,7 @@ function App() {
                     <Route path="/record" element={<RecordParticipation />} />
                     <Route path="/scores" element={<ScoreList />} />
                     <Route path="/quarter-score-lists" element={<QuarterScoreLists />} />
+                    <Route path="/presentation" element={<Presentation />} />
                     <Route path="/ptc" element={<PTCDashboard />} />
                     <Route path="/ptc/:id" element={<PTCStudentReport />} />
                     <Route path="/semester-exam" element={<SemesterExam />} />

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useReducer, ReactNode } from 'react';
-import { AppState, AcademicYear, Class, Student, ActivitySession, ParticipationRecord, Quarter, TrashItem, ScoreRecord, GradingSettings, AttendanceRecord, AttendanceSettings, PTCRecord, SemesterExamRecord, SemesterExamInfo, QuarterSheetInfo } from '../types';
+import { AppState, AcademicYear, Class, Student, ActivitySession, ParticipationRecord, Quarter, TrashItem, ScoreRecord, GradingSettings, AttendanceRecord, AttendanceSettings, PTCRecord, SemesterExamRecord, SemesterExamInfo, QuarterSheetInfo, PresentationRecord, PresentationSheetInfo } from '../types';
 import { v4 as uuidv4 } from 'uuid';
 import { doc, onSnapshot, setDoc, collection, writeBatch, getDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -38,7 +38,10 @@ type Action =
   | { type: 'UPDATE_PTC_RECORD'; payload: PTCRecord }
   | { type: 'UPDATE_EXAM_RECORD'; payload: SemesterExamRecord }
   | { type: 'UPDATE_EXAM_INFO'; payload: SemesterExamInfo }
-  | { type: 'UPDATE_QUARTER_SHEET_INFO'; payload: QuarterSheetInfo };
+  | { type: 'UPDATE_QUARTER_SHEET_INFO'; payload: QuarterSheetInfo }
+  | { type: 'UPDATE_PRESENTATION_RECORD'; payload: PresentationRecord }
+  | { type: 'BULK_UPDATE_PRESENTATION_RECORDS'; payload: PresentationRecord[] }
+  | { type: 'UPDATE_PRESENTATION_INFO'; payload: PresentationSheetInfo };
 
 const defaultGradingSettings: GradingSettings = {
   maxScores: { conduct: 10, hw: 100, quiz: 100, test: 100, cp: 10 },
@@ -64,6 +67,8 @@ const defaultState: AppState = {
   examRecords: [],
   examInfos: [],
   quarterSheetInfos: [],
+  presentationRecords: [],
+  presentationInfos: [],
   gradingSettings: defaultGradingSettings,
   attendanceSettings: defaultAttendanceSettings,
   trash: [],
@@ -486,6 +491,35 @@ const reducer = (state: AppState, action: Action): AppState => {
       }
       return { ...state, quarterSheetInfos: [...list, action.payload] };
     }
+    case 'UPDATE_PRESENTATION_RECORD': {
+      const list = state.presentationRecords || [];
+      const existing = list.find(p => p.id === action.payload.id);
+      if (existing) {
+        return { ...state, presentationRecords: list.map(p => p.id === action.payload.id ? action.payload : p) };
+      }
+      return { ...state, presentationRecords: [...list, action.payload] };
+    }
+    case 'BULK_UPDATE_PRESENTATION_RECORDS': {
+      const incoming = action.payload;
+      if (!incoming || incoming.length === 0) return state;
+      const incomingMap = new Map(incoming.map(r => [r.id, r]));
+      const existingList = state.presentationRecords || [];
+      const updated = existingList.map(r => incomingMap.get(r.id) || r);
+      const existingIds = new Set(existingList.map(r => r.id));
+      const brandNew = incoming.filter(r => !existingIds.has(r.id));
+      return {
+        ...state,
+        presentationRecords: [...updated, ...brandNew]
+      };
+    }
+    case 'UPDATE_PRESENTATION_INFO': {
+      const list = state.presentationInfos || [];
+      const existing = list.find(p => p.id === action.payload.id);
+      if (existing) {
+        return { ...state, presentationInfos: list.map(p => p.id === action.payload.id ? action.payload : p) };
+      }
+      return { ...state, presentationInfos: [...list, action.payload] };
+    }
     case 'CLEAR_ALL_DATA':
       return defaultState;
     default:
@@ -566,6 +600,8 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
             if (!parsedState.examRecords) parsedState.examRecords = [];
             if (!parsedState.examInfos) parsedState.examInfos = [];
             if (!parsedState.quarterSheetInfos) parsedState.quarterSheetInfos = [];
+            if (!parsedState.presentationRecords) parsedState.presentationRecords = [];
+            if (!parsedState.presentationInfos) parsedState.presentationInfos = [];
             if (!parsedState.gradingSettings) parsedState.gradingSettings = defaultGradingSettings;
             if (!parsedState.attendanceSettings) parsedState.attendanceSettings = defaultAttendanceSettings;
             

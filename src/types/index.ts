@@ -184,6 +184,37 @@ export interface QuarterSheetInfo {
   subject?: string;
 }
 
+export interface PresentationRecord {
+  id: string; // `${studentId}-${quarter}`
+  studentId: string;
+  classId: string;
+  quarter: Quarter;
+  group?: string;
+  pptPresentation?: number;
+  duration?: number;
+  teamwork?: number;
+  answers?: number;
+  questions?: string;
+}
+
+export interface PresentationSheetInfo {
+  id: string; // `${classId}-${quarter}`
+  classId: string;
+  quarter: Quarter;
+  title?: string;
+  campus?: string;
+  academicYear?: string;
+  teacherName?: string;
+  subject?: string;
+  presentationMode?: 'group' | 'individual';
+  maxScores?: {
+    ppt: number;
+    duration: number;
+    teamwork: number;
+    answers: number;
+  };
+}
+
 export interface AppState {
   academicYears: AcademicYear[];
   classes: Class[];
@@ -196,6 +227,8 @@ export interface AppState {
   examRecords: SemesterExamRecord[];
   examInfos: SemesterExamInfo[];
   quarterSheetInfos?: QuarterSheetInfo[];
+  presentationRecords?: PresentationRecord[];
+  presentationInfos?: PresentationSheetInfo[];
   gradingSettings: GradingSettings;
   attendanceSettings: AttendanceSettings;
   trash: TrashItem[];
