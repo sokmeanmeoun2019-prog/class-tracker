@@ -8,25 +8,46 @@ import {
   Upload,
   Search,
   SlidersHorizontal,
-  RotateCcw,
   CheckCircle2,
   AlertCircle,
   ArrowUpDown,
   Layers,
+  Save,
+  Pencil,
+  Eye,
+  Plus,
+  X,
+  ClipboardCheck,
+  Award,
   Info,
-  FileSpreadsheet
+  BookOpen
 } from 'lucide-react';
 import { useData } from '../store/DataContext';
-import { Quarter, PresentationRecord, PresentationSheetInfo } from '../types';
+import {
+  Quarter,
+  PresentationRecord,
+  PresentationSheetInfo,
+  PresentationSubScores
+} from '../types';
 import { getClassRoster } from '../utils/calculations';
 import { exportPresentationEvaluation } from '../utils/export';
+import {
+  PRESENTATION_RUBRIC,
+  PRESENTATION_GRADE_SCALE,
+  CRITERION_MAX_MAP,
+  GROUP_MAX_SCORE,
+  INDIVIDUAL_MAX_SCORE,
+  TOTAL_MAX_SCORE,
+  CriterionDef,
+  clampScore,
+  sumCriterionSubScores,
+  getPresentationScores,
+  hasAnyPresentationScore,
+  getPresentationGrade,
+  formatScoreNumber
+} from '../utils/presentationRubric';
 
-const DEFAULT_MAX_SCORES = {
-  ppt: 10,
-  duration: 50,
-  teamwork: 10,
-  answers: 30
-};
+type CriterionField = CriterionDef['id'];
 
 const normalizeName = (s: unknown): string =>
   String(s ?? '')
@@ -39,6 +60,7 @@ const normalizeHeader = (s: unknown): string =>
     .trim()
     .toLowerCase()
     .replace(/['’`]/g, '')
+    .replace(/\s*\(\s*\/\s*\d+\s*\)/g, '')
     .replace(/\s+/g, ' ');
 
 const parseOptionalScore = (raw: unknown): number | undefined => {
@@ -70,16 +92,29 @@ const Presentation = () => {
     }
   }, [classes, selectedClassId]);
 
+  // View & UI Controls
+  const [isEditing, setIsEditing] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
   const [sortBy, setSortBy] = useState<'roster' | 'group' | 'scoreDesc'>('roster');
-  const [showConfigPanel, setShowConfigPanel] = useState(false);
-  const [syncGroupShared, setSyncGroupShared] = useState(true);
-  const [importFeedback, setImportFeedback] = useState<{
+  const [showRubricPanel, setShowRubricPanel] = useState(false);
+  const [showGroupManager, setShowGroupManager] = useState(false);
+  const [syncGroupScores, setSyncGroupScores] = useState(true);
+  const [activeRubricStudentId, setActiveRubricStudentId] = useState<string | null>(null);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [selectedStudentIdsForGroup, setSelectedStudentIdsForGroup] = useState<string[]>([]);
+  const [targetAssignGroup, setTargetAssignGroup] = useState('');
+  const [limitWarning, setLimitWarning] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
-  const [savedNotice, setSavedNotice] = useState(false);
+
+  // Staged draft records & sheet info for explicit Save / Edit workflow
+  const [draftRecords, setDraftRecords] = useState<Record<string, PresentationRecord>>({});
+  const [draftInfo, setDraftInfo] = useState<PresentationSheetInfo | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -95,96 +130,135 @@ const Presentation = () => {
 
   const sheetInfoId = activeClass ? `${activeClass.id}-${selectedQuarter}` : '';
 
-  const currentInfo: PresentationSheetInfo = useMemo(() => {
+  const storedInfo: PresentationSheetInfo = useMemo(() => {
     const existing = (state.presentationInfos || []).find(i => i.id === sheetInfoId);
     const defaultYear = `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
     return {
       id: sheetInfoId,
       classId: activeClass?.id || '',
       quarter: selectedQuarter,
-      title: existing?.title ?? (activeClass ? `Presentation Evaluation for ${activeClass.name} (${defaultYear})` : ''),
+      title:
+        existing?.title ??
+        (activeClass ? `Presentation Assessment - ${activeClass.name} (${defaultYear})` : ''),
       campus: existing?.campus ?? '',
       academicYear: existing?.academicYear ?? defaultYear,
       teacherName: existing?.teacherName ?? '',
       subject: existing?.subject ?? '',
       presentationMode: existing?.presentationMode ?? 'group',
-      maxScores: {
-        ppt: existing?.maxScores?.ppt ?? DEFAULT_MAX_SCORES.ppt,
-        duration: existing?.maxScores?.duration ?? DEFAULT_MAX_SCORES.duration,
-        teamwork: existing?.maxScores?.teamwork ?? DEFAULT_MAX_SCORES.teamwork,
-        answers: existing?.maxScores?.answers ?? DEFAULT_MAX_SCORES.answers
-      }
+      groups: existing?.groups ?? []
     };
   }, [state.presentationInfos, sheetInfoId, activeClass, selectedQuarter]);
 
-  const maxScores = currentInfo.maxScores || DEFAULT_MAX_SCORES;
-  const totalMaxScore =
-    maxScores.ppt + maxScores.duration + maxScores.teamwork + maxScores.answers;
-  const presentationMode = currentInfo.presentationMode || 'group';
-
-  const recordMap = useMemo(() => {
-    const map = new Map<string, PresentationRecord>();
+  const storedRecordsMap = useMemo(() => {
+    const map: Record<string, PresentationRecord> = {};
     if (!activeClass) return map;
     (state.presentationRecords || []).forEach(r => {
       if (r.classId === activeClass.id && r.quarter === selectedQuarter) {
-        map.set(r.studentId, r);
+        map[r.studentId] = r;
       }
     });
     return map;
   }, [state.presentationRecords, activeClass, selectedQuarter]);
 
-  const uniqueGroups = useMemo(() => {
-    const set = new Set<string>();
+  // Sync draft state when class or quarter switches
+  useEffect(() => {
+    setDraftRecords(storedRecordsMap);
+    setDraftInfo(storedInfo);
+    setHasUnsavedChanges(false);
+    setActiveRubricStudentId(null);
+    setSelectedStudentIdsForGroup([]);
+  }, [sheetInfoId, storedRecordsMap, storedInfo]);
+
+  const activeInfo = draftInfo || storedInfo;
+  const presentationMode = activeInfo.presentationMode || 'group';
+
+  const getRecord = (studentId: string): PresentationRecord | undefined =>
+    draftRecords[studentId];
+
+  const buildRecord = (
+    studentId: string,
+    patch: Partial<PresentationRecord>
+  ): PresentationRecord => {
+    const existing = draftRecords[studentId];
+    return {
+      id: existing?.id || `${activeClass?.id}-${selectedQuarter}-${studentId}`,
+      studentId,
+      classId: activeClass?.id || '',
+      quarter: selectedQuarter,
+      group: existing?.group,
+      pptPresentation: existing?.pptPresentation,
+      duration: existing?.duration,
+      teamwork: existing?.teamwork,
+      presentationSkills: existing?.presentationSkills,
+      answers: existing?.answers,
+      audienceQuestions: existing?.audienceQuestions,
+      subScores: existing?.subScores ? { ...existing.subScores } : undefined,
+      questions: existing?.questions,
+      ...patch
+    };
+  };
+
+  const allGroups = useMemo(() => {
+    const set = new Set<string>(activeInfo.groups || []);
     rosterStudents.forEach(s => {
-      const grp = recordMap.get(s.id)?.group?.trim();
+      const grp = draftRecords[s.id]?.group?.trim();
       if (grp) set.add(grp);
     });
-    return Array.from(set).sort((a, b) => {
-      const na = Number(a);
-      const nb = Number(b);
-      if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
-      return a.localeCompare(b);
-    });
-  }, [rosterStudents, recordMap]);
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+    );
+  }, [activeInfo.groups, rosterStudents, draftRecords]);
 
-  const getStudentTotal = (rec?: PresentationRecord): number =>
-    (rec?.pptPresentation ?? 0) +
-    (rec?.duration ?? 0) +
-    (rec?.teamwork ?? 0) +
-    (rec?.answers ?? 0);
-
-  const isEvaluated = (rec?: PresentationRecord): boolean =>
-    rec?.pptPresentation !== undefined ||
-    rec?.duration !== undefined ||
-    rec?.teamwork !== undefined ||
-    rec?.answers !== undefined;
+  useEffect(() => {
+    if (allGroups.length > 0 && !targetAssignGroup) {
+      setTargetAssignGroup(allGroups[0]);
+    }
+  }, [allGroups, targetAssignGroup]);
 
   const stats = useMemo(() => {
     let evaluatedCount = 0;
-    let sumTotal = 0;
+    let totalSum = 0;
+    let groupSum = 0;
+    let indSum = 0;
     let highest = 0;
+    const gradeCounts: Record<string, number> = {
+      A: 0,
+      B: 0,
+      C: 0,
+      D: 0,
+      E: 0,
+      F: 0
+    };
+
     rosterStudents.forEach(s => {
-      const rec = recordMap.get(s.id);
-      const total = getStudentTotal(rec);
-      if (isEvaluated(rec)) {
+      const rec = draftRecords[s.id];
+      if (hasAnyPresentationScore(rec)) {
+        const calc = getPresentationScores(rec);
         evaluatedCount += 1;
-        sumTotal += total;
-        if (total > highest) highest = total;
+        totalSum += calc.totalScore;
+        groupSum += calc.groupScore;
+        indSum += calc.individualScore;
+        if (calc.totalScore > highest) highest = calc.totalScore;
+        const g = getPresentationGrade(calc.totalScore).grade;
+        gradeCounts[g] = (gradeCounts[g] || 0) + 1;
       }
     });
+
     return {
       totalStudents: rosterStudents.length,
       evaluatedCount,
-      avgScore: evaluatedCount > 0 ? sumTotal / evaluatedCount : 0,
+      avgTotal: evaluatedCount > 0 ? totalSum / evaluatedCount : 0,
+      avgGroup: evaluatedCount > 0 ? groupSum / evaluatedCount : 0,
+      avgIndividual: evaluatedCount > 0 ? indSum / evaluatedCount : 0,
       highestScore: highest,
-      groupCount: uniqueGroups.length
+      gradeCounts
     };
-  }, [rosterStudents, recordMap, uniqueGroups]);
+  }, [rosterStudents, draftRecords]);
 
   const displayedStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = rosterStudents.filter(s => {
-      const rec = recordMap.get(s.id);
+      const rec = draftRecords[s.id];
       const grp = rec?.group?.trim() || '';
 
       if (q) {
@@ -206,15 +280,12 @@ const Presentation = () => {
 
     if (sortBy === 'group') {
       return [...filtered].sort((a, b) => {
-        const ga = recordMap.get(a.id)?.group?.trim() || '';
-        const gb = recordMap.get(b.id)?.group?.trim() || '';
+        const ga = draftRecords[a.id]?.group?.trim() || '';
+        const gb = draftRecords[b.id]?.group?.trim() || '';
         if (ga === '' && gb !== '') return 1;
         if (ga !== '' && gb === '') return -1;
         if (ga !== gb) {
-          const na = Number(ga);
-          const nb = Number(gb);
-          if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
-          return ga.localeCompare(gb);
+          return ga.localeCompare(gb, undefined, { numeric: true, sensitivity: 'base' });
         }
         return a.displayNum - b.displayNum;
       });
@@ -222,141 +293,235 @@ const Presentation = () => {
 
     if (sortBy === 'scoreDesc') {
       return [...filtered].sort((a, b) => {
-        const ta = getStudentTotal(recordMap.get(a.id));
-        const tb = getStudentTotal(recordMap.get(b.id));
+        const ta = getPresentationScores(draftRecords[a.id]).totalScore;
+        const tb = getPresentationScores(draftRecords[b.id]).totalScore;
         if (tb !== ta) return tb - ta;
         return a.displayNum - b.displayNum;
       });
     }
 
     return filtered;
-  }, [rosterStudents, recordMap, searchQuery, groupFilter, sortBy]);
+  }, [rosterStudents, draftRecords, searchQuery, groupFilter, sortBy]);
 
-  const flashSaved = () => {
-    setSavedNotice(true);
-    window.setTimeout(() => setSavedNotice(false), 1800);
+  const showLimitAlert = (msg: string) => {
+    setLimitWarning(msg);
+    window.setTimeout(() => setLimitWarning(null), 2600);
   };
 
-  const updateSheetInfo = (patch: Partial<PresentationSheetInfo>) => {
+  const commitAllDrafts = (
+    recordsToSave: Record<string, PresentationRecord> = draftRecords,
+    infoToSave: PresentationSheetInfo = activeInfo
+  ) => {
     if (!activeClass) return;
+    const list = Object.values(recordsToSave);
+    if (list.length > 0) {
+      dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: list });
+    }
     dispatch({
       type: 'UPDATE_PRESENTATION_INFO',
       payload: {
-        ...currentInfo,
-        ...patch,
+        ...infoToSave,
         id: `${activeClass.id}-${selectedQuarter}`,
         classId: activeClass.id,
         quarter: selectedQuarter
       }
     });
-    flashSaved();
+    setHasUnsavedChanges(false);
+    setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    setStatusBanner({
+      type: 'success',
+      message: `Saved presentation assessments for ${activeClass.name} (Quarter ${selectedQuarter}).`
+    });
+    window.setTimeout(() => setStatusBanner(null), 3000);
   };
 
-  const buildRecord = (
-    studentId: string,
-    patch: Partial<PresentationRecord>
-  ): PresentationRecord => {
-    const existing = recordMap.get(studentId);
-    return {
-      id: existing?.id || `${activeClass?.id}-${selectedQuarter}-${studentId}`,
-      studentId,
-      classId: activeClass?.id || '',
-      quarter: selectedQuarter,
-      group: existing?.group,
-      pptPresentation: existing?.pptPresentation,
-      duration: existing?.duration,
-      teamwork: existing?.teamwork,
-      answers: existing?.answers,
-      questions: existing?.questions,
+  const updateDraftInfo = (patch: Partial<PresentationSheetInfo>) => {
+    setDraftInfo(prev => ({
+      ...(prev || storedInfo),
       ...patch
-    };
+    }));
+    setHasUnsavedChanges(true);
   };
 
-  const handleFieldChange = (
+  const handleCriterionScoreChange = (
     studentId: string,
-    field: keyof Pick<
-      PresentationRecord,
-      'group' | 'pptPresentation' | 'duration' | 'teamwork' | 'answers' | 'questions'
-    >,
-    value: string | number | undefined
+    field: CriterionField,
+    raw: string
   ) => {
-    if (!activeClass) return;
+    const max = CRITERION_MAX_MAP[field];
+    const criterionDef = PRESENTATION_RUBRIC.find(c => c.id === field);
+    let nextVal: number | undefined;
 
-    const updatedPrimary = buildRecord(studentId, { [field]: value });
-    const grp = updatedPrimary.group?.trim() || '';
-
-    const shouldSyncGroupField =
-      presentationMode === 'group' &&
-      syncGroupShared &&
-      grp !== '' &&
-      (field === 'pptPresentation' || field === 'duration' || field === 'questions');
-
-    if (shouldSyncGroupField) {
-      const teammates = rosterStudents.filter(s => {
-        if (s.id === studentId) return false;
-        const r = recordMap.get(s.id);
-        return (r?.group?.trim() || '') === grp;
-      });
-
-      if (teammates.length > 0) {
-        const batch: PresentationRecord[] = [
-          updatedPrimary,
-          ...teammates.map(t => buildRecord(t.id, { [field]: value }))
-        ];
-        dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: batch });
-        flashSaved();
-        return;
+    if (raw.trim() !== '') {
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return;
+      if (parsed < 0) {
+        nextVal = 0;
+      } else if (parsed > max) {
+        nextVal = max;
+        showLimitAlert(`${criterionDef?.label || field} cannot exceed ${max} points.`);
+      } else {
+        nextVal = Math.round(parsed * 100) / 100;
       }
     }
 
-    dispatch({ type: 'UPDATE_PRESENTATION_RECORD', payload: updatedPrimary });
-    flashSaved();
+    setDraftRecords(prev => {
+      const next = { ...prev };
+      const current = next[studentId];
+      // Clear criterion's sub-scores if user directly overrides criterion cell
+      const nextSubScores = current?.subScores ? { ...current.subScores } : undefined;
+      if (nextSubScores && criterionDef) {
+        criterionDef.subCriteria.forEach(sc => {
+          delete nextSubScores[sc.key];
+        });
+      }
+
+      const updatedPrimary = {
+        ...buildRecord(studentId, {}),
+        ...current,
+        [field]: nextVal,
+        subScores: nextSubScores
+      };
+      next[studentId] = updatedPrimary;
+
+      const grp = updatedPrimary.group?.trim() || '';
+      const isGroupCriterion = field === 'pptPresentation' || field === 'teamwork';
+      if (presentationMode === 'group' && syncGroupScores && grp && isGroupCriterion) {
+        rosterStudents.forEach(s => {
+          if (s.id === studentId) return;
+          const mate = next[s.id];
+          if ((mate?.group?.trim() || '') === grp) {
+            const mateSub = mate?.subScores ? { ...mate.subScores } : undefined;
+            if (mateSub && criterionDef) {
+              criterionDef.subCriteria.forEach(sc => {
+                delete mateSub[sc.key];
+              });
+            }
+            next[s.id] = {
+              ...buildRecord(s.id, {}),
+              ...mate,
+              [field]: nextVal,
+              subScores: mateSub
+            };
+          }
+        });
+      }
+      return next;
+    });
+    setHasUnsavedChanges(true);
   };
 
-  const handleScoreInput = (
+  const handleGroupOrQuestionsChange = (
     studentId: string,
-    field: 'pptPresentation' | 'duration' | 'teamwork' | 'answers',
-    raw: string
+    field: 'group' | 'questions',
+    value: string
   ) => {
-    if (raw.trim() === '') {
-      handleFieldChange(studentId, field, undefined);
-      return;
-    }
-    const num = Number(raw);
-    if (!Number.isFinite(num)) return;
-    handleFieldChange(studentId, field, Math.max(0, num));
+    setDraftRecords(prev => {
+      const next = { ...prev };
+      const current = next[studentId];
+      next[studentId] = {
+        ...buildRecord(studentId, {}),
+        ...current,
+        [field]: value || undefined
+      };
+      return next;
+    });
+    setHasUnsavedChanges(true);
   };
 
-  const handleSyncFromStudentToGroup = (studentId: string) => {
-    if (!activeClass) return;
-    const sourceRec = recordMap.get(studentId);
-    const grp = sourceRec?.group?.trim() || '';
-    if (!grp) return;
-
-    const batch = rosterStudents
-      .filter(s => (recordMap.get(s.id)?.group?.trim() || '') === grp)
-      .map(s =>
-        buildRecord(s.id, {
-          pptPresentation: sourceRec?.pptPresentation,
-          duration: sourceRec?.duration,
-          questions: sourceRec?.questions
-        })
-      );
-
-    if (batch.length > 0) {
-      dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: batch });
-      flashSaved();
+  const handleApplyGroupScores = (
+    groupName: string,
+    patch: {
+      pptPresentation?: number;
+      teamwork?: number;
+      subScoresPatch?: Partial<PresentationSubScores>;
     }
+  ) => {
+    const members = rosterStudents.filter(
+      s => (draftRecords[s.id]?.group?.trim() || '') === groupName
+    );
+    if (members.length === 0) return;
+
+    setDraftRecords(prev => {
+      const next = { ...prev };
+      members.forEach(m => {
+        const cur = next[m.id];
+        const mergedSub: PresentationSubScores = {
+          ...(cur?.subScores || {}),
+          ...(patch.subScoresPatch || {})
+        };
+        next[m.id] = {
+          ...buildRecord(m.id, {}),
+          ...cur,
+          ...(patch.pptPresentation !== undefined
+            ? { pptPresentation: clampScore(patch.pptPresentation, CRITERION_MAX_MAP.pptPresentation) }
+            : {}),
+          ...(patch.teamwork !== undefined
+            ? { teamwork: clampScore(patch.teamwork, CRITERION_MAX_MAP.teamwork) }
+            : {}),
+          subScores: mergedSub
+        };
+      });
+      return next;
+    });
+    setHasUnsavedChanges(true);
+  };
+
+  const handleCreateGroup = () => {
+    const trimmed = newGroupName.trim();
+    if (!trimmed) return;
+    const existing = activeInfo.groups || [];
+    if (!existing.includes(trimmed)) {
+      updateDraftInfo({ groups: [...existing, trimmed] });
+    }
+    setTargetAssignGroup(trimmed);
+    setNewGroupName('');
+  };
+
+  const handleAssignSelectedToGroup = () => {
+    const grp = targetAssignGroup.trim();
+    if (!grp || selectedStudentIdsForGroup.length === 0) return;
+
+    // Copy any existing shared group scores from the first existing member of that group
+    const existingMember = rosterStudents.find(
+      s => (draftRecords[s.id]?.group?.trim() || '') === grp
+    );
+    const existingGroupRec = existingMember ? draftRecords[existingMember.id] : undefined;
+
+    setDraftRecords(prev => {
+      const next = { ...prev };
+      selectedStudentIdsForGroup.forEach(sid => {
+        const cur = next[sid];
+        next[sid] = {
+          ...buildRecord(sid, {}),
+          ...cur,
+          group: grp,
+          ...(presentationMode === 'group' && existingGroupRec
+            ? {
+                pptPresentation: cur?.pptPresentation ?? existingGroupRec.pptPresentation,
+                teamwork: cur?.teamwork ?? existingGroupRec.teamwork
+              }
+            : {})
+        };
+      });
+      return next;
+    });
+
+    if (!(activeInfo.groups || []).includes(grp)) {
+      updateDraftInfo({ groups: [...(activeInfo.groups || []), grp] });
+    }
+    setSelectedStudentIdsForGroup([]);
+    setHasUnsavedChanges(true);
   };
 
   const handleExport = () => {
     if (!activeClass) return;
     exportPresentationEvaluation({
       students: rosterStudents,
-      records: Array.from(recordMap.values()),
+      records: Object.values(draftRecords),
       classObj: activeClass,
       quarter: selectedQuarter,
-      info: currentInfo
+      info: activeInfo
     });
   };
 
@@ -375,21 +540,22 @@ const Presentation = () => {
       });
 
       if (!matrix || matrix.length === 0) {
-        setImportFeedback({ type: 'error', message: 'The uploaded file is empty.' });
+        setStatusBanner({ type: 'error', message: 'The uploaded Excel file is empty.' });
         return;
       }
 
-      // Locate header row flexibly across first 10 rows
+      // Locate header row across top 10 rows
       let headerRowIndex = -1;
       for (let i = 0; i < Math.min(matrix.length, 10); i++) {
         const row = matrix[i].map(normalizeHeader);
         const hasName = row.some(c => c.includes('student') || c === 'name');
         const hasCriterion = row.some(
           c =>
-            c.includes('ptt') ||
             c.includes('ppt') ||
-            c.includes('duration') ||
+            c.includes('ptt') ||
             c.includes('teamwork') ||
+            c.includes('duration') ||
+            c.includes('skills') ||
             c.includes('answer')
         );
         if (hasName && hasCriterion) {
@@ -399,10 +565,10 @@ const Presentation = () => {
       }
 
       if (headerRowIndex === -1) {
-        setImportFeedback({
+        setStatusBanner({
           type: 'error',
           message:
-            'Could not find Presentation column headers (Student\'s name, PPT Presentation / PTT Preparation, Duration, Teamwork, Answers).'
+            'Could not find Presentation Assessment column headers (Student Name, PPT Presentation, Teamwork, Duration, etc.).'
         });
         return;
       }
@@ -412,82 +578,42 @@ const Presentation = () => {
         headers.findIndex(h => preds.some(fn => fn(h)));
 
       const nameCol = findCol([h => h.includes('student'), h => h === 'name']);
-      const groupCol = findCol([h => h === 'group' || h.includes('group')]);
-      const pptCol = findCol([
-        h => h.includes('ppt') || h.includes('ptt') || h.includes('preparation')
-      ]);
-      const durationCol = findCol([h => h.includes('duration')]);
+      const groupCol = findCol([h => h === 'group']);
+      const pptCol = findCol([h => h.includes('ppt') || h.includes('ptt')]);
       const teamworkCol = findCol([h => h.includes('teamwork')]);
-      const answersCol = findCol([h => h.includes('answer')]);
-      const questionsCol = findCol([h => h.includes('question')]);
+      const durationCol = findCol([h => h.includes('duration')]);
+      const skillsCol = findCol([h => h.includes('skills')]);
+      const answersCol = findCol([
+        h => h.includes('questions & answers') || h.includes('q&a') || h === 'answers'
+      ]);
+      const audienceCol = findCol([h => h.includes('audience')]);
+      const questionsCol = findCol([
+        h => h === 'questions' || h.includes('questions / notes') || h.includes('notes')
+      ]);
 
-      // Extract optional top title row if present above header
-      let importedTitle = currentInfo.title || '';
-      if (headerRowIndex > 0) {
-        const firstNonEmpty = matrix[0].find(c => String(c ?? '').trim() !== '');
-        if (firstNonEmpty) {
-          importedTitle = String(firstNonEmpty).trim();
-        }
-      }
-
-      const studentByName = new Map(
-        rosterStudents.map(s => [normalizeName(s.name), s])
-      );
-
-      const importedRecords: PresentationRecord[] = [];
+      const studentByName = new Map(rosterStudents.map(s => [normalizeName(s.name), s]));
+      const nextRecords: Record<string, PresentationRecord> = { ...draftRecords };
+      const importedList: PresentationRecord[] = [];
       const unmatchedNames: string[] = [];
-      let campusVal = currentInfo.campus || '';
-      let yearVal = currentInfo.academicYear || '';
-      let teacherVal = currentInfo.teacherName || '';
-      let subjectVal = currentInfo.subject || '';
-
-      const extractMetaValue = (row: unknown[], labelCol: number): string => {
-        const cellText = String(row[labelCol] ?? '').trim();
-        const colonIdx = cellText.indexOf(':');
-        if (colonIdx !== -1 && cellText.slice(colonIdx + 1).trim() !== '') {
-          return cellText.slice(colonIdx + 1).trim();
-        }
-        for (let c = labelCol + 1; c < row.length; c++) {
-          const val = String(row[c] ?? '').trim();
-          if (val !== '') return val;
-        }
-        return '';
-      };
+      const discoveredGroups = new Set<string>(activeInfo.groups || []);
 
       for (let r = headerRowIndex + 1; r < matrix.length; r++) {
         const row = matrix[r];
         if (!row) continue;
 
-        // Check if this row is part of the bottom metadata block
-        let isMetaRow = false;
-        for (let c = 0; c < Math.min(row.length, 4); c++) {
-          const low = normalizeHeader(row[c]);
-          if (low.startsWith('campus')) {
-            const v = extractMetaValue(row, c);
-            if (v) campusVal = v;
-            isMetaRow = true;
-            break;
-          }
-          if (low.startsWith('academic year') || low.startsWith('accademic year')) {
-            const v = extractMetaValue(row, c);
-            if (v) yearVal = v;
-            isMetaRow = true;
-            break;
-          }
-          if (low.startsWith('teachers name') || low.startsWith('teacher name')) {
-            const v = extractMetaValue(row, c);
-            if (v) teacherVal = v;
-            isMetaRow = true;
-            break;
-          }
-          if (low.startsWith('subject')) {
-            const v = extractMetaValue(row, c);
-            if (v) subjectVal = v;
-            isMetaRow = true;
-            break;
-          }
+        const firstFew = row.slice(0, 3).map(normalizeHeader);
+        if (
+          firstFew.some(
+            c =>
+              c.startsWith('campus') ||
+              c.startsWith('academic year') ||
+              c.startsWith('accademic year') ||
+              c.startsWith('teacher') ||
+              c.startsWith('subject')
+          )
+        ) {
+          continue;
         }
-        if (isMetaRow) continue;
 
         const rawStudentName = nameCol >= 0 ? String(row[nameCol] ?? '').trim() : '';
         if (!rawStudentName) continue;
@@ -499,57 +625,76 @@ const Presentation = () => {
         }
 
         const groupVal = groupCol >= 0 ? String(row[groupCol] ?? '').trim() : '';
-        const pptVal = pptCol >= 0 ? parseOptionalScore(row[pptCol]) : undefined;
-        const durVal = durationCol >= 0 ? parseOptionalScore(row[durationCol]) : undefined;
-        const tmwVal = teamworkCol >= 0 ? parseOptionalScore(row[teamworkCol]) : undefined;
-        const ansVal = answersCol >= 0 ? parseOptionalScore(row[answersCol]) : undefined;
-        const qVal = questionsCol >= 0 ? String(row[questionsCol] ?? '').trim() : '';
+        if (groupVal) discoveredGroups.add(groupVal);
 
-        importedRecords.push(
-          buildRecord(student.id, {
-            group: groupVal || undefined,
-            pptPresentation: pptVal,
-            duration: durVal,
-            teamwork: tmwVal,
-            answers: ansVal,
-            questions: qVal || undefined
-          })
-        );
+        const rec = buildRecord(student.id, {
+          group: groupVal || undefined,
+          pptPresentation:
+            pptCol >= 0
+              ? clampScore(parseOptionalScore(row[pptCol]), CRITERION_MAX_MAP.pptPresentation)
+              : undefined,
+          teamwork:
+            teamworkCol >= 0
+              ? clampScore(parseOptionalScore(row[teamworkCol]), CRITERION_MAX_MAP.teamwork)
+              : undefined,
+          duration:
+            durationCol >= 0
+              ? clampScore(parseOptionalScore(row[durationCol]), CRITERION_MAX_MAP.duration)
+              : undefined,
+          presentationSkills:
+            skillsCol >= 0
+              ? clampScore(parseOptionalScore(row[skillsCol]), CRITERION_MAX_MAP.presentationSkills)
+              : undefined,
+          answers:
+            answersCol >= 0
+              ? clampScore(parseOptionalScore(row[answersCol]), CRITERION_MAX_MAP.answers)
+              : undefined,
+          audienceQuestions:
+            audienceCol >= 0
+              ? clampScore(parseOptionalScore(row[audienceCol]), CRITERION_MAX_MAP.audienceQuestions)
+              : undefined,
+          questions: questionsCol >= 0 ? String(row[questionsCol] ?? '').trim() || undefined : undefined
+        });
+
+        nextRecords[student.id] = rec;
+        importedList.push(rec);
       }
 
-      if (importedRecords.length > 0) {
-        dispatch({ type: 'BULK_UPDATE_PRESENTATION_RECORDS', payload: importedRecords });
+      if (importedList.length > 0) {
+        const updatedInfo = {
+          ...activeInfo,
+          groups: Array.from(discoveredGroups)
+        };
+        setDraftRecords(nextRecords);
+        setDraftInfo(updatedInfo);
+        commitAllDrafts(nextRecords, updatedInfo);
+      } else {
+        setStatusBanner({
+          type: 'error',
+          message: `No matching student names found in ${activeClass.name}.`
+        });
       }
 
-      updateSheetInfo({
-        title: importedTitle,
-        campus: campusVal,
-        academicYear: yearVal,
-        teacherName: teacherVal,
-        subject: subjectVal
-      });
-
-      const unmatchedNote =
-        unmatchedNames.length > 0
-          ? ` (${unmatchedNames.length} name(s) not in ${activeClass.name} roster: ${unmatchedNames.slice(0, 4).join(', ')}${unmatchedNames.length > 4 ? '...' : ''})`
-          : '';
-
-      setImportFeedback({
-        type: importedRecords.length > 0 ? 'success' : 'error',
-        message:
-          importedRecords.length > 0
-            ? `Imported presentation scores for ${importedRecords.length} student(s) in ${activeClass.name} (Q${selectedQuarter}).${unmatchedNote}`
-            : `No matching student names found in ${activeClass.name}.${unmatchedNote}`
-      });
+      if (unmatchedNames.length > 0 && importedList.length > 0) {
+        setStatusBanner({
+          type: 'success',
+          message: `Imported ${importedList.length} student(s). Unmatched names skipped: ${unmatchedNames.slice(0, 4).join(', ')}${unmatchedNames.length > 4 ? '...' : ''}`
+        });
+      }
     } catch (err) {
-      setImportFeedback({
+      setStatusBanner({
         type: 'error',
-        message: `Failed to read file: ${err instanceof Error ? err.message : 'Invalid spreadsheet format'}`
+        message: `Failed to import Excel file: ${err instanceof Error ? err.message : 'Invalid file'}`
       });
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
+
+  const activeRubricStudent = useMemo(
+    () => rosterStudents.find(s => s.id === activeRubricStudentId) || null,
+    [rosterStudents, activeRubricStudentId]
+  );
 
   if (!activeClass) {
     return (
@@ -564,42 +709,90 @@ const Presentation = () => {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 bg-indigo-50 text-indigo-600 rounded-lg">
-              <PresentationIcon className="w-6 h-6" />
-            </div>
-            <div>
+    <div className="space-y-5">
+      {/* Page Header */}
+      <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 bg-indigo-50 text-indigo-600 rounded-xl shrink-0">
+            <PresentationIcon className="w-6 h-6" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-bold text-slate-900">Presentation Assessment</h1>
-              <p className="text-sm text-slate-500">
-                Evaluate group or individual presentations across PPT, Duration, Teamwork, Answers &amp; Questions
-              </p>
+              {lastSavedAt && !hasUnsavedChanges && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Saved {lastSavedAt}
+                </span>
+              )}
+              {hasUnsavedChanges && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                  Unsaved Changes
+                </span>
+              )}
             </div>
+            <p className="text-sm text-slate-500 mt-0.5">
+              100-Point Evaluation: Group Score (PPT 25 + Teamwork 15 = 40) + Individual Score (Duration 10 + Skills 20 + Q&amp;A 20 + Audience Q 10 = 60)
+            </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {savedNotice && (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-semibold border border-emerald-200">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Saved
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowGroupManager(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white text-slate-700 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+          >
+            <Users className="w-4 h-4 text-blue-600" />
+            Manage Groups
+          </button>
 
           <button
             type="button"
-            onClick={() => setShowConfigPanel(v => !v)}
-            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium border transition-colors ${
-              showConfigPanel
+            onClick={() => setShowRubricPanel(v => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition-colors ${
+              showRubricPanel
                 ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
             }`}
           >
-            <SlidersHorizontal className="w-4 h-4" />
-            Rubric &amp; Sheet Info
+            <BookOpen className="w-4 h-4" />
+            Rubric &amp; Scale
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsEditing(v => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition-colors ${
+              isEditing
+                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {isEditing ? (
+              <>
+                <Eye className="w-4 h-4" />
+                Review Mode
+              </>
+            ) : (
+              <>
+                <Pencil className="w-4 h-4" />
+                Edit Scores
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => commitAllDrafts()}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold shadow-sm transition-colors ${
+              hasUnsavedChanges
+                ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                : 'bg-slate-800 text-white hover:bg-slate-900'
+            }`}
+          >
+            <Save className="w-4 h-4" />
+            Save
           </button>
 
           <input
@@ -612,7 +805,7 @@ const Presentation = () => {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white text-slate-700 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white text-slate-700 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
           >
             <Upload className="w-4 h-4" />
             Import Excel
@@ -621,7 +814,7 @@ const Presentation = () => {
           <button
             type="button"
             onClick={handleExport}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-semibold hover:bg-emerald-700 shadow-sm transition-colors"
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-semibold hover:bg-emerald-700 shadow-sm transition-colors"
           >
             <Download className="w-4 h-4" />
             Export Excel
@@ -629,26 +822,33 @@ const Presentation = () => {
         </div>
       </div>
 
-      {/* Import Feedback Banner */}
-      {importFeedback && (
+      {/* Feedback / Bounds Alert Banners */}
+      {limitWarning && (
+        <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm font-medium">
+          <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+          <span>{limitWarning}</span>
+        </div>
+      )}
+
+      {statusBanner && (
         <div
-          className={`flex items-start justify-between gap-3 p-3.5 rounded-xl border text-sm ${
-            importFeedback.type === 'success'
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-sm ${
+            statusBanner.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
           }`}
         >
-          <div className="flex items-start gap-2.5">
-            {importFeedback.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-emerald-600" />
+          <div className="flex items-center gap-2">
+            {statusBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
             ) : (
-              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
             )}
-            <span>{importFeedback.message}</span>
+            <span>{statusBanner.message}</span>
           </div>
           <button
             type="button"
-            onClick={() => setImportFeedback(null)}
+            onClick={() => setStatusBanner(null)}
             className="text-xs font-semibold underline shrink-0"
           >
             Dismiss
@@ -656,9 +856,9 @@ const Presentation = () => {
         </div>
       )}
 
-      {/* Class, Quarter & Presentation Mode Bar */}
+      {/* Class, Quarter & Assessment Mode Controls */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-4">
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
               Class
@@ -669,7 +869,7 @@ const Presentation = () => {
                 setSelectedClassId(e.target.value);
                 setGroupFilter('ALL');
               }}
-              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               {classes.map(c => (
                 <option key={c.id} value={c.id}>
@@ -706,12 +906,12 @@ const Presentation = () => {
 
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
-              Presentation Mode
+              Assessment Mode
             </label>
             <div className="inline-flex bg-slate-100 p-1 rounded-lg">
               <button
                 type="button"
-                onClick={() => updateSheetInfo({ presentationMode: 'group' })}
+                onClick={() => updateDraftInfo({ presentationMode: 'group' })}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all ${
                   presentationMode === 'group'
                     ? 'bg-white text-indigo-700 shadow-sm'
@@ -719,11 +919,11 @@ const Presentation = () => {
                 }`}
               >
                 <Users className="w-3.5 h-3.5" />
-                Group
+                Group + Individual
               </button>
               <button
                 type="button"
-                onClick={() => updateSheetInfo({ presentationMode: 'individual' })}
+                onClick={() => updateDraftInfo({ presentationMode: 'individual' })}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all ${
                   presentationMode === 'individual'
                     ? 'bg-white text-indigo-700 shadow-sm'
@@ -731,142 +931,164 @@ const Presentation = () => {
                 }`}
               >
                 <User className="w-3.5 h-3.5" />
-                Individual
+                Individual Only
               </button>
             </div>
           </div>
         </div>
 
-        {/* Mode Sync Hint */}
         {presentationMode === 'group' && (
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 bg-indigo-50/70 border border-indigo-100 px-3 py-2 rounded-lg cursor-pointer select-none">
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 px-3 py-2 rounded-lg cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={syncGroupShared}
-              onChange={e => setSyncGroupShared(e.target.checked)}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              checked={syncGroupScores}
+              onChange={e => setSyncGroupScores(e.target.checked)}
+              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
             />
-            <span>Auto-sync PPT, Duration &amp; Questions across same group</span>
+            <span>Sync shared Group scores (PPT &amp; Teamwork) across group members</span>
           </label>
         )}
       </div>
 
-      {/* Collapsible Rubric & Sheet Metadata Panel */}
-      {showConfigPanel && (
+      {/* Collapsible Rubric Breakdown, Grading Scale & Sheet Info */}
+      {showRubricPanel && (
         <div className="bg-white rounded-xl border border-indigo-200 p-5 shadow-sm space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2">
-              <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-              <h2 className="text-sm font-bold text-slate-900">
-                Sheet Metadata &amp; Flexible Rubric Distribution
-              </h2>
+          {/* Sheet Metadata */}
+          <div>
+            <div className="flex items-center gap-2 mb-3">
+              <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+              <h2 className="text-sm font-bold text-slate-900">Sheet Metadata (Included in Excel Export)</h2>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                updateSheetInfo({ maxScores: { ...DEFAULT_MAX_SCORES } })
-              }
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 hover:text-indigo-800"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset Rubric (10 / 50 / 10 / 30 = 100)
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="lg:col-span-2">
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Sheet Title (Row 1 in Excel)
-              </label>
-              <input
-                type="text"
-                value={currentInfo.title || ''}
-                onChange={e => updateSheetInfo({ title: e.target.value })}
-                placeholder="e.g. Presentation Evaluation for 9th Grade (2023-2024)"
-                className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Campus
-              </label>
-              <input
-                type="text"
-                value={currentInfo.campus || ''}
-                onChange={e => updateSheetInfo({ campus: e.target.value })}
-                placeholder="e.g. TTP"
-                className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Academic Year
-              </label>
-              <input
-                type="text"
-                value={currentInfo.academicYear || ''}
-                onChange={e => updateSheetInfo({ academicYear: e.target.value })}
-                placeholder="e.g. 2023-2024"
-                className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Teacher&apos;s Name
-              </label>
-              <input
-                type="text"
-                value={currentInfo.teacherName || ''}
-                onChange={e => updateSheetInfo({ teacherName: e.target.value })}
-                placeholder="Teacher name"
-                className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 pt-1">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Subject
-              </label>
-              <input
-                type="text"
-                value={currentInfo.subject || ''}
-                onChange={e => updateSheetInfo({ subject: e.target.value })}
-                placeholder="e.g. Biology"
-                className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-            {(
-              [
-                ['ppt', 'PPT Presentation Max'],
-                ['duration', 'Duration Max'],
-                ['teamwork', 'Teamwork Max'],
-                ['answers', 'Answers Max']
-              ] as const
-            ).map(([key, label]) => (
-              <div key={key}>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  {label}
-                </label>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Title</label>
                 <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={maxScores[key]}
-                  onChange={e => {
-                    const val = Math.max(0, Number(e.target.value) || 0);
-                    updateSheetInfo({
-                      maxScores: {
-                        ...maxScores,
-                        [key]: val
-                      }
-                    });
-                  }}
+                  type="text"
+                  value={activeInfo.title || ''}
+                  onChange={e => updateDraftInfo({ title: e.target.value })}
                   className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
-            ))}
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Campus</label>
+                <input
+                  type="text"
+                  value={activeInfo.campus || ''}
+                  onChange={e => updateDraftInfo({ campus: e.target.value })}
+                  placeholder="e.g. TTP"
+                  className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Academic Year</label>
+                <input
+                  type="text"
+                  value={activeInfo.academicYear || ''}
+                  onChange={e => updateDraftInfo({ academicYear: e.target.value })}
+                  placeholder="e.g. 2023-2024"
+                  className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Subject / Teacher</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={activeInfo.subject || ''}
+                    onChange={e => updateDraftInfo({ subject: e.target.value })}
+                    placeholder="Subject"
+                    className="w-full px-2 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <input
+                    type="text"
+                    value={activeInfo.teacherName || ''}
+                    onChange={e => updateDraftInfo({ teacherName: e.target.value })}
+                    placeholder="Teacher"
+                    className="w-full px-2 py-1.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 border-t border-slate-100 pt-4">
+            {/* 6 Criteria & 16 Sub-criteria */}
+            <div className="lg:col-span-2">
+              <h3 className="text-sm font-bold text-slate-900 mb-2.5">
+                Detailed Assessment Rubric (Total 100 Points)
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {PRESENTATION_RUBRIC.map(c => (
+                  <div
+                    key={c.id}
+                    className={`rounded-lg border p-3 ${
+                      c.category === 'group'
+                        ? 'bg-blue-50/40 border-blue-200'
+                        : 'bg-teal-50/40 border-teal-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-bold text-slate-900">
+                        {c.number}. {c.label}
+                      </span>
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                          c.category === 'group'
+                            ? 'bg-blue-100 text-blue-800'
+                            : 'bg-teal-100 text-teal-800'
+                        }`}
+                      >
+                        {c.max} pts ({c.category === 'group' ? 'Group' : 'Individual'})
+                      </span>
+                    </div>
+                    <ul className="space-y-1 text-xs text-slate-600">
+                      {c.subCriteria.map(sc => (
+                        <li key={sc.key} className="flex items-center justify-between">
+                          <span>• {sc.label}</span>
+                          <span className="font-semibold text-slate-800">{sc.max} pts</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Grading Scale */}
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 mb-2.5 flex items-center gap-1.5">
+                <Award className="w-4 h-4 text-indigo-600" />
+                Grading System
+              </h3>
+              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-100 text-slate-700">
+                    <tr>
+                      <th className="py-2 px-3 text-left">Score</th>
+                      <th className="py-2 px-3 text-center">Grade</th>
+                      <th className="py-2 px-3 text-left">Performance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {PRESENTATION_GRADE_SCALE.map(b => (
+                      <tr key={b.grade} className="bg-white">
+                        <td className="py-2 px-3 font-medium text-slate-700">
+                          {b.min}–{b.max}
+                        </td>
+                        <td className="py-2 px-3 text-center">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded font-bold border ${b.badgeClass}`}
+                          >
+                            {b.grade}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 text-slate-700">{b.performance}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -877,37 +1099,51 @@ const Presentation = () => {
           <p className="text-xs font-medium text-slate-500">Evaluated Students</p>
           <p className="text-2xl font-bold text-slate-900 mt-1">
             {stats.evaluatedCount}{' '}
-            <span className="text-sm font-medium text-slate-400">
-              / {stats.totalStudents}
-            </span>
+            <span className="text-sm font-medium text-slate-400">/ {stats.totalStudents}</span>
           </p>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <p className="text-xs font-medium text-slate-500">Class Average</p>
-          <p className="text-2xl font-bold text-indigo-600 mt-1">
-            {stats.avgScore.toFixed(1)}{' '}
-            <span className="text-sm font-medium text-slate-400">/ {totalMaxScore}</span>
+          <p className="text-xs font-medium text-slate-500">Group / Individual Average</p>
+          <p className="text-lg font-bold text-slate-900 mt-1.5">
+            <span className="text-blue-700">{stats.avgGroup.toFixed(1)}/{GROUP_MAX_SCORE}</span>
+            <span className="text-slate-300 mx-1.5">|</span>
+            <span className="text-teal-700">{stats.avgIndividual.toFixed(1)}/{INDIVIDUAL_MAX_SCORE}</span>
           </p>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <p className="text-xs font-medium text-slate-500">Highest Score</p>
-          <p className="text-2xl font-bold text-emerald-600 mt-1">
-            {stats.highestScore}{' '}
-            <span className="text-sm font-medium text-slate-400">/ {totalMaxScore}</span>
-          </p>
+          <p className="text-xs font-medium text-slate-500">Class Average Total</p>
+          <div className="flex items-center gap-2 mt-1">
+            <p className="text-2xl font-bold text-indigo-600">
+              {stats.avgTotal.toFixed(1)}{' '}
+              <span className="text-sm font-medium text-slate-400">/ {TOTAL_MAX_SCORE}</span>
+            </p>
+            {stats.evaluatedCount > 0 && (
+              <span
+                className={`text-xs font-bold px-2 py-0.5 rounded border ${
+                  getPresentationGrade(stats.avgTotal).badgeClass
+                }`}
+              >
+                {getPresentationGrade(stats.avgTotal).grade}
+              </span>
+            )}
+          </div>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <p className="text-xs font-medium text-slate-500">Presentation Groups</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">
-            {stats.groupCount}{' '}
-            <span className="text-xs font-medium text-slate-400 ml-1">
-              ({presentationMode === 'group' ? 'Group Mode' : 'Individual Mode'})
-            </span>
-          </p>
+          <p className="text-xs font-medium text-slate-500">Grade Distribution (A–F)</p>
+          <div className="flex flex-wrap gap-1.5 mt-2">
+            {PRESENTATION_GRADE_SCALE.map(b => (
+              <span
+                key={b.grade}
+                className={`text-[11px] font-semibold px-1.5 py-0.5 rounded border ${b.badgeClass}`}
+              >
+                {b.grade}: {stats.gradeCounts[b.grade] || 0}
+              </span>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Filter & Search Toolbar */}
+      {/* Filter & Sort Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative flex-1 max-w-md">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -928,8 +1164,8 @@ const Presentation = () => {
               onChange={e => setGroupFilter(e.target.value)}
               className="text-xs font-medium text-slate-700 bg-transparent focus:outline-none"
             >
-              <option value="ALL">All Groups</option>
-              {uniqueGroups.map(g => (
+              <option value="ALL">All Groups ({allGroups.length})</option>
+              {allGroups.map(g => (
                 <option key={g} value={g}>
                   Group {g}
                 </option>
@@ -946,224 +1182,248 @@ const Presentation = () => {
               className="text-xs font-medium text-slate-700 bg-transparent focus:outline-none"
             >
               <option value="roster">Order: Class Roster</option>
-              <option value="group">Order: Group Number</option>
+              <option value="group">Order: Group</option>
               <option value="scoreDesc">Order: Highest Score</option>
             </select>
           </div>
         </div>
       </div>
 
-      {/* Assessment Table */}
+      {/* Main Assessment Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-sm">
-            {currentInfo.title || `Presentation Evaluation - ${activeClass.name}`}
-          </span>
-          <span className="text-xs text-slate-300">
-            Quarter {selectedQuarter} • Total Max: {totalMaxScore} pts
-          </span>
-        </div>
-
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[1040px]">
+          <table className="w-full text-left border-collapse min-w-[1160px]">
             <thead>
+              {/* Group vs Individual Super-Header */}
+              <tr className="text-[11px] font-bold uppercase tracking-wider border-b border-slate-200">
+                <th colSpan={3} className="py-2 px-3 bg-slate-800 text-white">
+                  Student &amp; Group Info
+                </th>
+                <th colSpan={3} className="py-2 px-2 text-center bg-blue-700 text-white border-l border-blue-600">
+                  Group Score Assessment (40 pts)
+                </th>
+                <th colSpan={5} className="py-2 px-2 text-center bg-teal-700 text-white border-l border-teal-600">
+                  Individual Score Assessment (60 pts)
+                </th>
+                <th colSpan={3} className="py-2 px-2 text-center bg-indigo-700 text-white border-l border-indigo-600">
+                  Final Evaluation (100 pts)
+                </th>
+              </tr>
+
+              {/* 6 Criteria Headers */}
               <tr className="bg-slate-100 border-b border-slate-200 text-xs font-semibold text-slate-700">
-                <th className="py-3 px-3 text-center w-12">No.</th>
-                <th className="py-3 px-3 min-w-[190px]">Student&apos;s Name</th>
-                <th className="py-3 px-2.5 text-center w-24">Group</th>
-                <th className="py-3 px-2 text-center w-28">
-                  <div>PPT Presentation</div>
-                  <div className="text-[10px] font-normal text-slate-500">
-                    / {maxScores.ppt}
-                  </div>
+                <th className="py-2.5 px-2.5 text-center w-11">No.</th>
+                <th className="py-2.5 px-3 min-w-[175px]">Student&apos;s Name</th>
+                <th className="py-2.5 px-2 text-center w-24">Group</th>
+
+                {/* Group Criteria */}
+                <th className="py-2.5 px-2 text-center w-24 bg-blue-50/70 border-l border-slate-200">
+                  <div>PPT Pres.</div>
+                  <div className="text-[10px] font-normal text-blue-700">Max 25</div>
                 </th>
-                <th className="py-3 px-2 text-center w-32">
-                  <div>Presentation Duration</div>
-                  <div className="text-[10px] font-normal text-slate-500">
-                    / {maxScores.duration}
-                  </div>
-                </th>
-                <th className="py-3 px-2 text-center w-24">
+                <th className="py-2.5 px-2 text-center w-24 bg-blue-50/70">
                   <div>Teamwork</div>
-                  <div className="text-[10px] font-normal text-slate-500">
-                    / {maxScores.teamwork}
-                  </div>
+                  <div className="text-[10px] font-normal text-blue-700">Max 15</div>
                 </th>
-                <th className="py-3 px-2 text-center w-24">
-                  <div>Answers</div>
-                  <div className="text-[10px] font-normal text-slate-500">
-                    / {maxScores.answers}
-                  </div>
+                <th className="py-2.5 px-2 text-center w-24 bg-blue-100/70 text-blue-900">
+                  <div>Group</div>
+                  <div className="text-[10px] font-normal text-blue-700">/ 40</div>
                 </th>
-                <th className="py-3 px-3 text-center w-24 bg-indigo-50/70 text-indigo-900">
-                  <div>Scores</div>
-                  <div className="text-[10px] font-normal text-indigo-600">
-                    / {totalMaxScore}
-                  </div>
+
+                {/* Individual Criteria */}
+                <th className="py-2.5 px-2 text-center w-24 bg-teal-50/70 border-l border-slate-200">
+                  <div>Duration</div>
+                  <div className="text-[10px] font-normal text-teal-700">Max 10</div>
                 </th>
-                <th className="py-3 px-3 min-w-[290px]">Questions</th>
+                <th className="py-2.5 px-2 text-center w-24 bg-teal-50/70">
+                  <div>Pres. Skills</div>
+                  <div className="text-[10px] font-normal text-teal-700">Max 20</div>
+                </th>
+                <th className="py-2.5 px-2 text-center w-24 bg-teal-50/70">
+                  <div>Q&amp;A</div>
+                  <div className="text-[10px] font-normal text-teal-700">Max 20</div>
+                </th>
+                <th className="py-2.5 px-2 text-center w-24 bg-teal-50/70">
+                  <div>Audience Q</div>
+                  <div className="text-[10px] font-normal text-teal-700">Max 10</div>
+                </th>
+                <th className="py-2.5 px-2 text-center w-24 bg-teal-100/70 text-teal-900">
+                  <div>Individual</div>
+                  <div className="text-[10px] font-normal text-teal-700">/ 60</div>
+                </th>
+
+                {/* Summary */}
+                <th className="py-2.5 px-2 text-center w-20 bg-indigo-50 border-l border-slate-200 text-indigo-900">
+                  <div>Total</div>
+                  <div className="text-[10px] font-normal text-indigo-700">/ 100</div>
+                </th>
+                <th className="py-2.5 px-2 text-center w-32 bg-indigo-50 text-indigo-900">
+                  Grade
+                </th>
+                <th className="py-2.5 px-2.5 text-center w-24 bg-indigo-50 text-indigo-900">
+                  Rubric
+                </th>
               </tr>
             </thead>
+
             <tbody className="divide-y divide-slate-200 text-sm">
               {displayedStudents.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-slate-500 text-sm">
-                    No students match the current filter in {activeClass.name}.
+                  <td colSpan={14} className="py-10 text-center text-slate-500">
+                    No students match the selected filter in {activeClass.name}.
                   </td>
                 </tr>
               ) : (
                 displayedStudents.map((student, idx) => {
-                  const rec = recordMap.get(student.id);
-                  const total = getStudentTotal(rec);
-                  const rowBg = idx % 2 === 1 ? 'bg-slate-50/80' : 'bg-white';
-                  const overMax = {
-                    ppt: (rec?.pptPresentation ?? 0) > maxScores.ppt,
-                    duration: (rec?.duration ?? 0) > maxScores.duration,
-                    teamwork: (rec?.teamwork ?? 0) > maxScores.teamwork,
-                    answers: (rec?.answers ?? 0) > maxScores.answers
-                  };
+                  const rec = getRecord(student.id);
+                  const calc = getPresentationScores(rec);
+                  const evaluated = hasAnyPresentationScore(rec);
+                  const gradeInfo = getPresentationGrade(calc.totalScore);
+                  const rowBg = idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white';
+
+                  const renderInputCell = (
+                    field: CriterionField,
+                    value: number | undefined,
+                    max: number,
+                    tintClass: string
+                  ) => (
+                    <td className={`py-2 px-1.5 text-center ${tintClass}`}>
+                      {isEditing ? (
+                        <input
+                          type="number"
+                          min={0}
+                          max={max}
+                          step="any"
+                          inputMode="decimal"
+                          value={value ?? ''}
+                          onChange={e =>
+                            handleCriterionScoreChange(student.id, field, e.target.value)
+                          }
+                          placeholder="-"
+                          className="w-16 px-1.5 py-1.5 text-center text-sm border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      ) : (
+                        <span className="font-medium text-slate-800">
+                          {value !== undefined ? formatScoreNumber(value) : '—'}
+                        </span>
+                      )}
+                    </td>
+                  );
 
                   return (
-                    <tr key={student.id} className={`${rowBg} hover:bg-indigo-50/30 align-top transition-colors`}>
-                      <td className="py-2.5 px-3 text-center font-medium text-slate-500 pt-3.5">
+                    <tr
+                      key={student.id}
+                      className={`${rowBg} hover:bg-indigo-50/25 transition-colors`}
+                    >
+                      <td className="py-2.5 px-2.5 text-center font-medium text-slate-500">
                         {student.displayNum}
                       </td>
-                      <td className="py-2.5 px-3 pt-3">
+                      <td className="py-2.5 px-3">
                         <div className="font-medium text-slate-900">{student.name}</div>
                         {student.khmerName && (
                           <div className="text-xs text-slate-500">{student.khmerName}</div>
                         )}
                       </td>
-                      <td className="py-2.5 px-2 pt-2.5 text-center">
-                        <div className="flex flex-col items-center gap-1">
+                      <td className="py-2 px-2 text-center">
+                        {isEditing ? (
                           <input
                             type="text"
+                            list="presentation-group-options"
                             value={rec?.group ?? ''}
                             onChange={e =>
-                              handleFieldChange(
-                                student.id,
-                                'group',
-                                e.target.value
-                              )
+                              handleGroupOrQuestionsChange(student.id, 'group', e.target.value)
                             }
-                            placeholder={presentationMode === 'group' ? '#' : 'Ind'}
-                            className="w-16 px-2 py-1.5 text-center text-sm border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            placeholder={presentationMode === 'group' ? 'Grp #' : 'Ind'}
+                            className="w-20 px-2 py-1.5 text-center text-xs font-medium border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                           />
-                          {presentationMode === 'group' && rec?.group?.trim() && (
-                            <button
-                              type="button"
-                              title="Copy this student's PPT, Duration & Questions to all teammates in this group"
-                              onClick={() => handleSyncFromStudentToGroup(student.id)}
-                              className="text-[10px] font-medium text-indigo-600 hover:underline"
-                            >
-                              Sync Grp {rec.group.trim()}
-                            </button>
-                          )}
-                        </div>
+                        ) : (
+                          <span className="inline-block px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs font-medium">
+                            {rec?.group || '—'}
+                          </span>
+                        )}
                       </td>
 
-                      <td className="py-2.5 px-2 pt-2.5 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          max={maxScores.ppt}
-                          step="any"
-                          inputMode="decimal"
-                          value={rec?.pptPresentation ?? ''}
-                          onChange={e =>
-                            handleScoreInput(student.id, 'pptPresentation', e.target.value)
-                          }
-                          placeholder="-"
-                          className={`w-20 px-2 py-1.5 text-center text-sm border rounded-md bg-white focus:outline-none focus:ring-2 ${
-                            overMax.ppt
-                              ? 'border-amber-400 focus:ring-amber-500 text-amber-700'
-                              : 'border-slate-200 focus:ring-indigo-500'
-                          }`}
-                        />
-                      </td>
-
-                      <td className="py-2.5 px-2 pt-2.5 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          max={maxScores.duration}
-                          step="any"
-                          inputMode="decimal"
-                          value={rec?.duration ?? ''}
-                          onChange={e =>
-                            handleScoreInput(student.id, 'duration', e.target.value)
-                          }
-                          placeholder="-"
-                          className={`w-20 px-2 py-1.5 text-center text-sm border rounded-md bg-white focus:outline-none focus:ring-2 ${
-                            overMax.duration
-                              ? 'border-amber-400 focus:ring-amber-500 text-amber-700'
-                              : 'border-slate-200 focus:ring-indigo-500'
-                          }`}
-                        />
-                      </td>
-
-                      <td className="py-2.5 px-2 pt-2.5 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          max={maxScores.teamwork}
-                          step="any"
-                          inputMode="decimal"
-                          value={rec?.teamwork ?? ''}
-                          onChange={e =>
-                            handleScoreInput(student.id, 'teamwork', e.target.value)
-                          }
-                          placeholder="-"
-                          className={`w-20 px-2 py-1.5 text-center text-sm border rounded-md bg-white focus:outline-none focus:ring-2 ${
-                            overMax.teamwork
-                              ? 'border-amber-400 focus:ring-amber-500 text-amber-700'
-                              : 'border-slate-200 focus:ring-indigo-500'
-                          }`}
-                        />
-                      </td>
-
-                      <td className="py-2.5 px-2 pt-2.5 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          max={maxScores.answers}
-                          step="any"
-                          inputMode="decimal"
-                          value={rec?.answers ?? ''}
-                          onChange={e =>
-                            handleScoreInput(student.id, 'answers', e.target.value)
-                          }
-                          placeholder="-"
-                          className={`w-20 px-2 py-1.5 text-center text-sm border rounded-md bg-white focus:outline-none focus:ring-2 ${
-                            overMax.answers
-                              ? 'border-amber-400 focus:ring-amber-500 text-amber-700'
-                              : 'border-slate-200 focus:ring-indigo-500'
-                          }`}
-                        />
-                      </td>
-
-                      <td className="py-2.5 px-3 pt-3.5 text-center bg-indigo-50/40">
-                        <span
-                          className={`inline-block min-w-[3rem] px-2.5 py-1 rounded-md font-bold text-sm ${
-                            isEvaluated(rec)
-                              ? 'bg-indigo-100 text-indigo-800'
-                              : 'bg-slate-100 text-slate-500'
-                          }`}
-                        >
-                          {Number.isInteger(total) ? total : total.toFixed(1)}
+                      {/* Group Criteria Cells */}
+                      {renderInputCell(
+                        'pptPresentation',
+                        rec?.pptPresentation,
+                        CRITERION_MAX_MAP.pptPresentation,
+                        'bg-blue-50/25 border-l border-slate-200'
+                      )}
+                      {renderInputCell(
+                        'teamwork',
+                        rec?.teamwork,
+                        CRITERION_MAX_MAP.teamwork,
+                        'bg-blue-50/25'
+                      )}
+                      <td className="py-2 px-2 text-center bg-blue-50/60">
+                        <span className="inline-block min-w-[2.5rem] px-2 py-1 rounded bg-blue-100 text-blue-900 font-bold text-xs">
+                          {formatScoreNumber(calc.groupScore)}
                         </span>
                       </td>
 
-                      <td className="py-2 px-3">
-                        <textarea
-                          rows={2}
-                          value={rec?.questions ?? ''}
-                          onChange={e =>
-                            handleFieldChange(student.id, 'questions', e.target.value)
-                          }
-                          placeholder="Enter Q&A questions..."
-                          className="w-full px-2.5 py-1.5 text-xs leading-relaxed border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-y min-h-[52px]"
-                        />
+                      {/* Individual Criteria Cells */}
+                      {renderInputCell(
+                        'duration',
+                        rec?.duration,
+                        CRITERION_MAX_MAP.duration,
+                        'bg-teal-50/25 border-l border-slate-200'
+                      )}
+                      {renderInputCell(
+                        'presentationSkills',
+                        rec?.presentationSkills,
+                        CRITERION_MAX_MAP.presentationSkills,
+                        'bg-teal-50/25'
+                      )}
+                      {renderInputCell(
+                        'answers',
+                        rec?.answers,
+                        CRITERION_MAX_MAP.answers,
+                        'bg-teal-50/25'
+                      )}
+                      {renderInputCell(
+                        'audienceQuestions',
+                        rec?.audienceQuestions,
+                        CRITERION_MAX_MAP.audienceQuestions,
+                        'bg-teal-50/25'
+                      )}
+                      <td className="py-2 px-2 text-center bg-teal-50/60">
+                        <span className="inline-block min-w-[2.5rem] px-2 py-1 rounded bg-teal-100 text-teal-900 font-bold text-xs">
+                          {formatScoreNumber(calc.individualScore)}
+                        </span>
+                      </td>
+
+                      {/* Total & Grade */}
+                      <td className="py-2 px-2 text-center bg-indigo-50/40 border-l border-slate-200">
+                        <span className="text-sm font-bold text-indigo-900">
+                          {formatScoreNumber(calc.totalScore)}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 text-center bg-indigo-50/40">
+                        {evaluated ? (
+                          <div className="flex flex-col items-center leading-tight">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded text-xs font-bold border ${gradeInfo.badgeClass}`}
+                            >
+                              {gradeInfo.grade}
+                            </span>
+                            <span className="text-[10px] text-slate-600 mt-0.5">
+                              {gradeInfo.performance}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 text-center bg-indigo-50/40">
+                        <button
+                          type="button"
+                          onClick={() => setActiveRubricStudentId(student.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-600 hover:text-white transition-colors"
+                        >
+                          <ClipboardCheck className="w-3.5 h-3.5" />
+                          Rubric
+                        </button>
                       </td>
                     </tr>
                   );
@@ -1173,30 +1433,574 @@ const Presentation = () => {
           </table>
         </div>
 
-        {/* Footer Info Strip matching Excel metadata */}
-        <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600">
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+        <datalist id="presentation-group-options">
+          {allGroups.map(g => (
+            <option key={g} value={g} />
+          ))}
+        </datalist>
+
+        <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+          <div className="inline-flex items-center gap-1.5">
+            <Info className="w-3.5 h-3.5 text-slate-400" />
             <span>
-              <strong className="text-slate-800">Campus:</strong>{' '}
-              {currentInfo.campus || '—'}
-            </span>
-            <span>
-              <strong className="text-slate-800">Academic Year:</strong>{' '}
-              {currentInfo.academicYear || '—'}
-            </span>
-            <span>
-              <strong className="text-slate-800">Teacher&apos;s name:</strong>{' '}
-              {currentInfo.teacherName || '—'}
-            </span>
-            <span>
-              <strong className="text-slate-800">Subject:</strong>{' '}
-              {currentInfo.subject || '—'}
+              Click <strong>Rubric</strong> on any student to score all 16 sub-criteria and record Q&amp;A notes, then click <strong>Save</strong>.
             </span>
           </div>
-          <div className="inline-flex items-center gap-1.5 text-slate-500">
-            <Info className="w-3.5 h-3.5" />
-            <span>Scores calculate automatically and save instantly.</span>
+          <span>
+            Campus: <strong>{activeInfo.campus || '—'}</strong> • Academic Year:{' '}
+            <strong>{activeInfo.academicYear || '—'}</strong>
+          </span>
+        </div>
+      </div>
+
+      {/* Detailed Student Sub-Criteria Rubric Modal */}
+      {activeRubricStudent && (
+        <StudentRubricModal
+          studentName={activeRubricStudent.name}
+          studentKhmerName={activeRubricStudent.khmerName}
+          record={buildRecord(activeRubricStudent.id, {})}
+          isGroupSyncEnabled={presentationMode === 'group' && syncGroupScores}
+          allGroups={allGroups}
+          onClose={() => setActiveRubricStudentId(null)}
+          onApply={(updatedRec, syncGroup) => {
+            setDraftRecords(prev => {
+              const next = { ...prev, [activeRubricStudent.id]: updatedRec };
+              const grp = updatedRec.group?.trim() || '';
+              if (syncGroup && grp) {
+                rosterStudents.forEach(s => {
+                  if (s.id === activeRubricStudent.id) return;
+                  const mate = next[s.id];
+                  if ((mate?.group?.trim() || '') === grp) {
+                    const mergedSub: PresentationSubScores = {
+                      ...(mate?.subScores || {}),
+                      contentAccuracy: updatedRec.subScores?.contentAccuracy,
+                      organization: updatedRec.subScores?.organization,
+                      visualDesign: updatedRec.subScores?.visualDesign,
+                      creativity: updatedRec.subScores?.creativity,
+                      equalParticipation: updatedRec.subScores?.equalParticipation,
+                      cooperation: updatedRec.subScores?.cooperation,
+                      groupCoordination: updatedRec.subScores?.groupCoordination
+                    };
+                    next[s.id] = {
+                      ...buildRecord(s.id, {}),
+                      ...mate,
+                      pptPresentation: updatedRec.pptPresentation,
+                      teamwork: updatedRec.teamwork,
+                      subScores: mergedSub
+                    };
+                  }
+                });
+              }
+              return next;
+            });
+            setHasUnsavedChanges(true);
+            setActiveRubricStudentId(null);
+          }}
+        />
+      )}
+
+      {/* Group Creation & Group Scoring Drawer/Modal */}
+      {showGroupManager && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-2.5">
+                <Users className="w-5 h-5 text-blue-600" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Manage Presentation Groups &amp; Group Scores
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Create groups, assign students, and enter shared Group scores (PPT Presentation /25 &amp; Teamwork /15)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGroupManager(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-6">
+              {/* Create Group & Bulk Assign */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    1. Create New Group
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newGroupName}
+                      onChange={e => setNewGroupName(e.target.value)}
+                      placeholder={`e.g. ${allGroups.length + 1} or Group A`}
+                      className="flex-1 px-3 py-1.5 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCreateGroup}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Add Group
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    2. Assign Checked Students to Group ({selectedStudentIdsForGroup.length} selected)
+                  </label>
+                  <div className="flex gap-2">
+                    <select
+                      value={targetAssignGroup}
+                      onChange={e => setTargetAssignGroup(e.target.value)}
+                      className="flex-1 px-3 py-1.5 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="">Select target group...</option>
+                      {allGroups.map(g => (
+                        <option key={g} value={g}>
+                          Group {g}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!targetAssignGroup || selectedStudentIdsForGroup.length === 0}
+                      onClick={handleAssignSelectedToGroup}
+                      className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-40"
+                    >
+                      Assign
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group Score Cards */}
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5">
+                  Group Assessment Cards (Shared PPT Presentation + Teamwork = 40 pts)
+                </h3>
+                {allGroups.length === 0 ? (
+                  <p className="text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-4">
+                    No groups created yet. Add a group above or type a group number in the table.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {allGroups.map(grp => {
+                      const members = rosterStudents.filter(
+                        s => (draftRecords[s.id]?.group?.trim() || '') === grp
+                      );
+                      const sample = members.length > 0 ? draftRecords[members[0].id] : undefined;
+                      const groupTotal =
+                        (sample?.pptPresentation ?? 0) + (sample?.teamwork ?? 0);
+
+                      return (
+                        <div
+                          key={grp}
+                          className="border border-blue-200 bg-blue-50/30 rounded-xl p-3.5 space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <span className="font-bold text-sm text-slate-900">
+                                Group {grp}
+                              </span>
+                              <span className="ml-2 text-xs text-slate-500">
+                                ({members.length} member{members.length === 1 ? '' : 's'})
+                              </span>
+                            </div>
+                            <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 text-xs font-bold">
+                              Group Score: {formatScoreNumber(groupTotal)} / 40
+                            </span>
+                          </div>
+
+                          <div className="text-xs text-slate-600 line-clamp-2">
+                            {members.length > 0
+                              ? members.map(m => m.name).join(', ')
+                              : 'No students assigned yet'}
+                          </div>
+
+                          {members.length > 0 && (
+                            <div className="grid grid-cols-2 gap-2 pt-1">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                                  PPT Presentation (Max 25)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={25}
+                                  step="any"
+                                  value={sample?.pptPresentation ?? ''}
+                                  onChange={e => {
+                                    const raw = e.target.value;
+                                    if (raw === '') return;
+                                    const val = Math.min(25, Math.max(0, Number(raw) || 0));
+                                    handleApplyGroupScores(grp, { pptPresentation: val });
+                                  }}
+                                  className="w-full px-2.5 py-1 text-sm border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                                  Teamwork (Max 15)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={15}
+                                  step="any"
+                                  value={sample?.teamwork ?? ''}
+                                  onChange={e => {
+                                    const raw = e.target.value;
+                                    if (raw === '') return;
+                                    const val = Math.min(15, Math.max(0, Number(raw) || 0));
+                                    handleApplyGroupScores(grp, { teamwork: val });
+                                  }}
+                                  className="w-full px-2.5 py-1 text-sm border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Student Checklist for Quick Group Assignment */}
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
+                  Class Roster (Select Students to Assign)
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto border border-slate-200 rounded-xl p-3 bg-slate-50">
+                  {rosterStudents.map(s => {
+                    const checked = selectedStudentIdsForGroup.includes(s.id);
+                    const grp = draftRecords[s.id]?.group?.trim();
+                    return (
+                      <label
+                        key={s.id}
+                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={e => {
+                              setSelectedStudentIdsForGroup(prev =>
+                                e.target.checked
+                                  ? [...prev, s.id]
+                                  : prev.filter(id => id !== s.id)
+                              );
+                            }}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span className="truncate font-medium">
+                            {s.displayNum}. {s.name}
+                          </span>
+                        </div>
+                        <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          {grp ? `Grp ${grp}` : 'Unassigned'}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowGroupManager(false)}
+                className="px-4 py-2 bg-slate-800 text-white rounded-lg text-sm font-semibold hover:bg-slate-900"
+              >
+                Done
+              </button>
+            </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface StudentRubricModalProps {
+  studentName: string;
+  studentKhmerName?: string;
+  record: PresentationRecord;
+  isGroupSyncEnabled: boolean;
+  allGroups: string[];
+  onClose: () => void;
+  onApply: (updatedRecord: PresentationRecord, syncGroup: boolean) => void;
+}
+
+const StudentRubricModal: React.FC<StudentRubricModalProps> = ({
+  studentName,
+  studentKhmerName,
+  record,
+  isGroupSyncEnabled,
+  allGroups,
+  onClose,
+  onApply
+}) => {
+  const [localRec, setLocalRec] = useState<PresentationRecord>(() => ({
+    ...record,
+    subScores: { ...(record.subScores || {}) }
+  }));
+  const [syncGroupOnApply, setSyncGroupOnApply] = useState(
+    isGroupSyncEnabled && Boolean(record.group?.trim())
+  );
+
+  const calc = useMemo(() => getPresentationScores(localRec), [localRec]);
+  const gradeInfo = useMemo(
+    () => getPresentationGrade(calc.totalScore),
+    [calc.totalScore]
+  );
+
+  const handleSubScoreChange = (
+    criterion: CriterionDef,
+    subKey: keyof PresentationSubScores,
+    subMax: number,
+    raw: string
+  ) => {
+    const parsed = raw.trim() === '' ? undefined : Number(raw);
+    if (parsed !== undefined && !Number.isFinite(parsed)) return;
+
+    const clampedSub =
+      parsed === undefined ? undefined : clampScore(parsed, subMax);
+
+    setLocalRec(prev => {
+      const nextSubScores: PresentationSubScores = {
+        ...(prev.subScores || {}),
+        [subKey]: clampedSub
+      };
+      const newCriterionTotal = sumCriterionSubScores(nextSubScores, criterion);
+      return {
+        ...prev,
+        [criterion.id]: newCriterionTotal,
+        subScores: nextSubScores
+      };
+    });
+  };
+
+  const handleDirectCriterionChange = (
+    criterion: CriterionDef,
+    raw: string
+  ) => {
+    const parsed = raw.trim() === '' ? undefined : Number(raw);
+    if (parsed !== undefined && !Number.isFinite(parsed)) return;
+    const clamped =
+      parsed === undefined ? undefined : clampScore(parsed, criterion.max);
+
+    setLocalRec(prev => {
+      const nextSubScores: PresentationSubScores = { ...(prev.subScores || {}) };
+      criterion.subCriteria.forEach(sc => {
+        delete nextSubScores[sc.key];
+      });
+      return {
+        ...prev,
+        [criterion.id]: clamped,
+        subScores: nextSubScores
+      };
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">
+              {studentName}
+              {studentKhmerName && (
+                <span className="ml-2 text-sm font-normal text-slate-500">
+                  ({studentKhmerName})
+                </span>
+              )}
+            </h2>
+            <div className="flex flex-wrap items-center gap-3 mt-1 text-xs">
+              <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-semibold">
+                Group: {formatScoreNumber(calc.groupScore)} / 40
+              </span>
+              <span className="px-2 py-0.5 rounded bg-teal-100 text-teal-900 font-semibold">
+                Individual: {formatScoreNumber(calc.individualScore)} / 60
+              </span>
+              <span className="px-2.5 py-0.5 rounded bg-indigo-100 text-indigo-900 font-bold">
+                Total: {formatScoreNumber(calc.totalScore)} / 100
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded font-bold border ${gradeInfo.badgeClass}`}
+              >
+                Grade {gradeInfo.grade} • {gradeInfo.performance}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-5 overflow-y-auto space-y-5">
+          {/* Group selector */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3">
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-bold text-slate-700">Group:</label>
+              <input
+                type="text"
+                list="modal-group-list"
+                value={localRec.group ?? ''}
+                onChange={e =>
+                  setLocalRec(prev => ({ ...prev, group: e.target.value || undefined }))
+                }
+                placeholder="Group # or Individual"
+                className="w-32 px-2.5 py-1 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <datalist id="modal-group-list">
+                {allGroups.map(g => (
+                  <option key={g} value={g} />
+                ))}
+              </datalist>
+            </div>
+
+            {localRec.group?.trim() && (
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-blue-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncGroupOnApply}
+                  onChange={e => setSyncGroupOnApply(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span>
+                  Apply PPT Presentation &amp; Teamwork scores to all members of Group{' '}
+                  {localRec.group.trim()}
+                </span>
+              </label>
+            )}
+          </div>
+
+          {/* 6 Criteria with Sub-Criteria */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {PRESENTATION_RUBRIC.map(c => {
+              const cVal = localRec[c.id];
+              const isGroup = c.category === 'group';
+              return (
+                <div
+                  key={c.id}
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    isGroup
+                      ? 'border-blue-200 bg-blue-50/25'
+                      : 'border-teal-200 bg-teal-50/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200/70 pb-2">
+                    <div>
+                      <div className="text-sm font-bold text-slate-900">
+                        {c.number}. {c.label}
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider ${
+                          isGroup ? 'text-blue-700' : 'text-teal-700'
+                        }`}
+                      >
+                        {isGroup ? 'Group Criterion' : 'Individual Criterion'} • Max {c.max} pts
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={c.max}
+                        step="any"
+                        value={cVal ?? ''}
+                        onChange={e => handleDirectCriterionChange(c, e.target.value)}
+                        placeholder="-"
+                        className="w-16 px-2 py-1 text-center font-bold text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      <span className="text-xs font-semibold text-slate-500">/ {c.max}</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {c.subCriteria.map(sc => {
+                      const subVal = localRec.subScores?.[sc.key];
+                      return (
+                        <div
+                          key={sc.key}
+                          className="flex items-center justify-between gap-2 text-xs"
+                        >
+                          <label className="text-slate-700 font-medium">{sc.label}</label>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <input
+                              type="number"
+                              min={0}
+                              max={sc.max}
+                              step="any"
+                              value={subVal ?? ''}
+                              onChange={e =>
+                                handleSubScoreChange(c, sc.key, sc.max, e.target.value)
+                              }
+                              placeholder="-"
+                              className="w-14 px-1.5 py-1 text-center text-xs border border-slate-200 rounded bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            <span className="text-[11px] text-slate-400 w-7">/{sc.max}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Q&A & Audience Questions Notes */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1.5">
+              Questions &amp; Presenter Notes
+            </label>
+            <textarea
+              rows={3}
+              value={localRec.questions ?? ''}
+              onChange={e =>
+                setLocalRec(prev => ({ ...prev, questions: e.target.value || undefined }))
+              }
+              placeholder="Record audience questions, Q&A notes, or teacher feedback..."
+              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 bg-white text-slate-700 border border-slate-200 rounded-lg text-sm font-medium hover:bg-slate-100"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => onApply(localRec, syncGroupOnApply)}
+            className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700 shadow-sm"
+          >
+            Apply Rubric Scores
+          </button>
         </div>
       </div>
     </div>

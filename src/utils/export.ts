@@ -1,5 +1,14 @@
 import * as XLSX from 'xlsx';
 import { Student, ParticipationRecord, Class, Quarter, GradingSettings, ScoreRecord, QuarterSheetInfo, PresentationRecord, PresentationSheetInfo } from '../types';
+import {
+  PRESENTATION_RUBRIC,
+  PRESENTATION_GRADE_SCALE,
+  CRITERION_MAX_MAP,
+  clampScore,
+  getPresentationScores,
+  hasAnyPresentationScore,
+  getPresentationGrade
+} from './presentationRubric';
 import { 
   getStudentQuarterTotal, 
   getStudentSemesterTotal, 
@@ -1657,7 +1666,7 @@ export const parseExcelStudents = async (file: File): Promise<any[]> => {
 
 const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="6">
+  <fonts count="7">
     <font>
       <sz val="11"/>
       <color rgb="FF111827"/>
@@ -1688,7 +1697,7 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
     <font>
       <b/>
       <sz val="11"/>
-      <color rgb="FF1E293B"/>
+      <color rgb="FFFFFFFF"/>
       <name val="Calibri"/>
       <family val="2"/>
     </font>
@@ -1698,14 +1707,25 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       <name val="Calibri"/>
       <family val="2"/>
     </font>
+    <font>
+      <b/>
+      <sz val="11"/>
+      <color rgb="FF065F46"/>
+      <name val="Calibri"/>
+      <family val="2"/>
+    </font>
   </fonts>
-  <fills count="6">
+  <fills count="10">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF1E293B"/><bgColor indexed="64"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/><bgColor indexed="64"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF3F4F6"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1D4ED8"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF0F766E"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF4338CA"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF2FF"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
   <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
@@ -1717,17 +1737,17 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       <diagonal/>
     </border>
     <border>
-      <left style="thin"><color rgb="FF64748B"/></left>
-      <right style="thin"><color rgb="FF64748B"/></right>
-      <top style="thin"><color rgb="FF64748B"/></top>
-      <bottom style="medium"><color rgb="FF475569"/></bottom>
+      <left style="thin"><color rgb="FF475569"/></left>
+      <right style="thin"><color rgb="FF475569"/></right>
+      <top style="thin"><color rgb="FF475569"/></top>
+      <bottom style="medium"><color rgb="FF334155"/></bottom>
       <diagonal/>
     </border>
   </borders>
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="13">
+  <cellXfs count="18">
     <!-- 0: Default -->
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <!-- 1: Title Banner (#1E293B white bold 14pt) -->
@@ -1747,7 +1767,7 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       <alignment horizontal="left" vertical="center" wrapText="1"/>
     </xf>
     <!-- 5: White Row Score Total -->
-    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+    <xf numFmtId="0" fontId="3" fillId="9" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
       <alignment horizontal="center" vertical="center"/>
     </xf>
     <!-- 6: White Row Questions (Wrap Top-Left) -->
@@ -1763,7 +1783,7 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       <alignment horizontal="left" vertical="center" wrapText="1"/>
     </xf>
     <!-- 9: Gray Row Score Total -->
-    <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+    <xf numFmtId="0" fontId="3" fillId="9" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
       <alignment horizontal="center" vertical="center"/>
     </xf>
     <!-- 10: Gray Row Questions (Wrap Top-Left) -->
@@ -1771,45 +1791,64 @@ const PRESENTATION_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       <alignment horizontal="left" vertical="top" wrapText="1"/>
     </xf>
     <!-- 11: Metadata Label -->
-    <xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">
       <alignment horizontal="left" vertical="center"/>
     </xf>
-    <!-- 12: Metadata Value -->
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">
-      <alignment horizontal="left" vertical="center"/>
+    <!-- 12: Metadata Value / Subtitle -->
+    <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center" wrapText="1"/>
+    </xf>
+    <!-- 13: Section Header Blue (Group Score) -->
+    <xf numFmtId="0" fontId="4" fillId="6" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 14: Section Header Teal (Individual Score) -->
+    <xf numFmtId="0" fontId="4" fillId="7" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 15: Section Header Indigo (Summary/Grade) -->
+    <xf numFmtId="0" fontId="4" fillId="8" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 16: White Subtotal Bold -->
+    <xf numFmtId="0" fontId="6" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
+    </xf>
+    <!-- 17: Gray Subtotal Bold -->
+    <xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center"/>
     </xf>
   </cellXfs>
 </styleSheet>`;
 
-/**
- * Exports Presentation Evaluation assessment matching the exact structure and layout
- * of the reference Excel workbook (title row, 9 columns, live SUM formula, wrapped questions,
- * zebra striping, and footer metadata).
- */
-export const exportPresentationEvaluation = (params: {
+function buildPresentationMainWorksheetXml(params: {
   students: (Student & { displayNum: number })[];
   records: PresentationRecord[];
   classObj: Class;
   quarter: Quarter;
   info?: PresentationSheetInfo;
-}) => {
+}): string {
   const { students, records, classObj, quarter, info } = params;
-  const cleanClassName = classObj.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const filename = `${cleanClassName}_Q${quarter}_Presentation_Evaluation.xlsx`;
-
   const academicYear = info?.academicYear?.trim() || `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
-  const titleText = info?.title?.trim() || `Presentation Evaluation for ${classObj.name} (${academicYear})`;
+  const titleText = info?.title?.trim() || `Presentation Assessment - ${classObj.name} (${academicYear})`;
+  const subtitleText = `Quarter ${quarter}  |  Campus: ${info?.campus || '—'}  |  Academic Year: ${academicYear}  |  Teacher: ${info?.teacherName || '—'}  |  Subject: ${info?.subject || '—'}`;
 
   const colWidths = [
-    { min: 1, max: 1, width: 6 },   // No.
-    { min: 2, max: 2, width: 26 },  // Student's name
-    { min: 3, max: 3, width: 9 },   // Group
-    { min: 4, max: 4, width: 17 },  // PPT Presentation
-    { min: 5, max: 5, width: 22 },  // Presentation Duration
-    { min: 6, max: 6, width: 13 },  // Teamwork
-    { min: 7, max: 7, width: 12 },  // Answers
-    { min: 8, max: 8, width: 12 },  // Scores
-    { min: 9, max: 9, width: 58 },  // Questions
+    { min: 1, max: 1, width: 6 },   // A: No.
+    { min: 2, max: 2, width: 25 },  // B: Student's Name
+    { min: 3, max: 3, width: 10 },  // C: Group
+    { min: 4, max: 4, width: 17 },  // D: PPT Presentation (/25)
+    { min: 5, max: 5, width: 14 },  // E: Teamwork (/15)
+    { min: 6, max: 6, width: 16 },  // F: Group Score (/40)
+    { min: 7, max: 7, width: 18 },  // G: Presentation Duration (/10)
+    { min: 8, max: 8, width: 18 },  // H: Presentation Skills (/20)
+    { min: 9, max: 9, width: 19 },  // I: Questions & Answers (/20)
+    { min: 10, max: 10, width: 18 }, // J: Audience Questions (/10)
+    { min: 11, max: 11, width: 17 }, // K: Individual Score (/60)
+    { min: 12, max: 12, width: 16 }, // L: Total Score (/100)
+    { min: 13, max: 13, width: 9 },  // M: Grade
+    { min: 14, max: 14, width: 19 }, // N: Performance
+    { min: 15, max: 15, width: 42 }  // O: Questions / Notes
   ];
 
   const colsXml = colWidths
@@ -1818,91 +1857,341 @@ export const exportPresentationEvaluation = (params: {
 
   const rowsXml: string[] = [];
 
-  // Row 1: Merged Title Banner (A1:I1)
-  const titleCells = Array.from({ length: 9 }, (_, i) =>
-    renderCell(`${colName(i)}1`, i === 0 ? titleText : '', 1)
-  ).join('');
-  rowsXml.push(`    <row r="1" ht="30" customHeight="1">${titleCells}</row>`);
+  // Row 1: Title
+  rowsXml.push(
+    `    <row r="1" ht="30" customHeight="1">${Array.from({ length: 15 }, (_, i) =>
+      renderCell(`${colName(i)}1`, i === 0 ? titleText : '', 1)
+    ).join('')}</row>`
+  );
 
-  // Row 2: Column Headers
+  // Row 2: Subtitle metadata bar
+  rowsXml.push(
+    `    <row r="2" ht="22" customHeight="1">${Array.from({ length: 15 }, (_, i) =>
+      renderCell(`${colName(i)}2`, i === 0 ? subtitleText : '', 12)
+    ).join('')}</row>`
+  );
+
+  // Row 3: Section Group Headers
+  const sectionCells = [
+    renderCell('A3', 'Student Info', 2),
+    renderCell('B3', '', 2),
+    renderCell('C3', '', 2),
+    renderCell('D3', 'Group Assessment (Max 40)', 13),
+    renderCell('E3', '', 13),
+    renderCell('F3', '', 13),
+    renderCell('G3', 'Individual Assessment (Max 60)', 14),
+    renderCell('H3', '', 14),
+    renderCell('I3', '', 14),
+    renderCell('J3', '', 14),
+    renderCell('K3', '', 14),
+    renderCell('L3', 'Final Evaluation (Max 100)', 15),
+    renderCell('M3', '', 15),
+    renderCell('N3', '', 15),
+    renderCell('O3', '', 15)
+  ].join('');
+  rowsXml.push(`    <row r="3" ht="24" customHeight="1">${sectionCells}</row>`);
+
+  // Row 4: Column Headers
   const headers = [
     'No.',
-    "Student's name",
+    "Student's Name",
     'Group',
-    'PPT Presentation',
-    'Presentation Duration',
-    'Teamwork',
-    'Answers',
-    'Scores',
-    'Questions'
+    'PPT Presentation (/25)',
+    'Teamwork (/15)',
+    'Group Score (/40)',
+    'Presentation Duration (/10)',
+    'Presentation Skills (/20)',
+    'Questions & Answers (/20)',
+    'Audience Questions (/10)',
+    'Individual Score (/60)',
+    'Total Score (/100)',
+    'Grade',
+    'Performance',
+    'Questions / Notes'
   ];
-  const headerCells = headers.map((h, i) => renderCell(`${colName(i)}2`, h, 2)).join('');
-  rowsXml.push(`    <row r="2" ht="28" customHeight="1">${headerCells}</row>`);
+  rowsXml.push(
+    `    <row r="4" ht="30" customHeight="1">${headers.map((h, i) => renderCell(`${colName(i)}4`, h, 2)).join('')}</row>`
+  );
 
-  // Row 3+: Student Rows
+  // Row 5+: Student Data
   students.forEach((student, idx) => {
-    const excelRow = idx + 3;
+    const r = idx + 5;
     const isGray = idx % 2 === 1;
     const cStyle = isGray ? 7 : 3;
     const lStyle = isGray ? 8 : 4;
-    const sStyle = isGray ? 9 : 5;
+    const subStyle = isGray ? 17 : 16;
+    const totStyle = isGray ? 9 : 5;
     const qStyle = isGray ? 10 : 6;
 
     const rec = records.find(
-      r => r.studentId === student.id && r.classId === classObj.id && r.quarter === quarter
+      x => x.studentId === student.id && x.classId === classObj.id && x.quarter === quarter
     );
-
-    const ppt = typeof rec?.pptPresentation === 'number' ? rec.pptPresentation : undefined;
-    const dur = typeof rec?.duration === 'number' ? rec.duration : undefined;
-    const tmw = typeof rec?.teamwork === 'number' ? rec.teamwork : undefined;
-    const ans = typeof rec?.answers === 'number' ? rec.answers : undefined;
-    const total = (ppt ?? 0) + (dur ?? 0) + (tmw ?? 0) + (ans ?? 0);
+    const evaluated = hasAnyPresentationScore(rec);
+    const calc = getPresentationScores(rec);
+    const gradeInfo = getPresentationGrade(calc.totalScore);
     const questionsText = rec?.questions || '';
 
-    // Estimate row height for wrapped multi-line Questions
     const lines = questionsText
-      ? questionsText.split(/\r?\n/).reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / 52)), 0)
+      ? questionsText.split(/\r?\n/).reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / 38)), 0)
       : 1;
     const rowHeight = Math.max(22, lines * 16 + 6);
 
-    const scoreFormulaCell = `<c r="H${excelRow}" s="${sStyle}" t="n"><f>SUM(D${excelRow}:G${excelRow})</f><v>${total}</v></c>`;
+    const pptVal = clampScore(rec?.pptPresentation, CRITERION_MAX_MAP.pptPresentation);
+    const tmwVal = clampScore(rec?.teamwork, CRITERION_MAX_MAP.teamwork);
+    const durVal = clampScore(rec?.duration, CRITERION_MAX_MAP.duration);
+    const skillVal = clampScore(rec?.presentationSkills, CRITERION_MAX_MAP.presentationSkills);
+    const ansVal = clampScore(rec?.answers, CRITERION_MAX_MAP.answers);
+    const audVal = clampScore(rec?.audienceQuestions, CRITERION_MAX_MAP.audienceQuestions);
+
+    const groupFormulaCell = `<c r="F${r}" s="${subStyle}" t="n"><f>SUM(D${r}:E${r})</f><v>${calc.groupScore}</v></c>`;
+    const indFormulaCell = `<c r="K${r}" s="${subStyle}" t="n"><f>SUM(G${r}:J${r})</f><v>${calc.individualScore}</v></c>`;
+    const totalFormulaCell = `<c r="L${r}" s="${totStyle}" t="n"><f>F${r}+K${r}</f><v>${calc.totalScore}</v></c>`;
+    const gradeFormulaCell = `<c r="M${r}" s="${totStyle}" t="str"><f>IF(COUNT(D${r},E${r},G${r},H${r},I${r},J${r})=0,"-",IF(L${r}>=90,"A",IF(L${r}>=80,"B",IF(L${r}>=70,"C",IF(L${r}>=60,"D",IF(L${r}>=50,"E","F"))))))</f><v>${evaluated ? gradeInfo.grade : '-'}</v></c>`;
+    const perfFormulaCell = `<c r="N${r}" s="${totStyle}" t="str"><f>IF(COUNT(D${r},E${r},G${r},H${r},I${r},J${r})=0,"-",IF(L${r}>=90,"Excellent",IF(L${r}>=80,"Very Good",IF(L${r}>=70,"Good",IF(L${r}>=60,"Satisfactory",IF(L${r}>=50,"Needs Improvement","Unsatisfactory"))))))</f><v>${evaluated ? gradeInfo.performance : '-'}</v></c>`;
 
     const cells = [
-      renderCell(`A${excelRow}`, student.displayNum, cStyle),
-      renderCell(`B${excelRow}`, student.name, lStyle),
-      renderCell(`C${excelRow}`, rec?.group ?? '', cStyle),
-      renderCell(`D${excelRow}`, ppt, cStyle),
-      renderCell(`E${excelRow}`, dur, cStyle),
-      renderCell(`F${excelRow}`, tmw, cStyle),
-      renderCell(`G${excelRow}`, ans, cStyle),
-      scoreFormulaCell,
-      renderCell(`I${excelRow}`, questionsText, qStyle)
+      renderCell(`A${r}`, student.displayNum, cStyle),
+      renderCell(`B${r}`, student.name, lStyle),
+      renderCell(`C${r}`, rec?.group ?? '', cStyle),
+      renderCell(`D${r}`, pptVal, cStyle),
+      renderCell(`E${r}`, tmwVal, cStyle),
+      groupFormulaCell,
+      renderCell(`G${r}`, durVal, cStyle),
+      renderCell(`H${r}`, skillVal, cStyle),
+      renderCell(`I${r}`, ansVal, cStyle),
+      renderCell(`J${r}`, audVal, cStyle),
+      indFormulaCell,
+      totalFormulaCell,
+      gradeFormulaCell,
+      perfFormulaCell,
+      renderCell(`O${r}`, questionsText, qStyle)
     ].join('');
 
-    rowsXml.push(`    <row r="${excelRow}" ht="${rowHeight}" customHeight="1">${cells}</row>`);
+    rowsXml.push(`    <row r="${r}" ht="${rowHeight}" customHeight="1">${cells}</row>`);
   });
 
-  // Footer Metadata Block (after 1 blank row)
-  const metaStart = students.length + 4;
+  // Footer Metadata Block
+  const metaStart = students.length + 6;
   const metaRows: [string, string][] = [
     ['Campus:', info?.campus || ''],
     ['Academic Year:', info?.academicYear || academicYear],
-    ["Teacher's name:", info?.teacherName || ''],
+    ["Teacher's Name:", info?.teacherName || ''],
     ['Subject:', info?.subject || '']
   ];
-
   metaRows.forEach(([label, val], idx) => {
     const r = metaStart + idx;
     rowsXml.push(
-      `    <row r="${r}" ht="20" customHeight="1">${renderCell(`B${r}`, label, 11)}${renderCell(`C${r}`, val, 12)}</row>`
+      `    <row r="${r}" ht="20" customHeight="1">${renderCell(`B${r}`, label, 11)}${renderCell(`C${r}`, val, 0)}</row>`
     );
   });
 
-  const worksheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetViews>
     <sheetView workbookViewId="0">
-      <pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/>
+      <pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <sheetFormatPr defaultRowHeight="22"/>
+  <cols>
+${colsXml}
+  </cols>
+  <sheetData>
+${rowsXml.join('\n')}
+  </sheetData>
+  <mergeCells count="6">
+    <mergeCell ref="A1:O1"/>
+    <mergeCell ref="A2:O2"/>
+    <mergeCell ref="A3:C3"/>
+    <mergeCell ref="D3:F3"/>
+    <mergeCell ref="G3:K3"/>
+    <mergeCell ref="L3:O3"/>
+  </mergeCells>
+  <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
+</worksheet>`;
+}
+
+function buildPresentationSubCriteriaWorksheetXml(params: {
+  students: (Student & { displayNum: number })[];
+  records: PresentationRecord[];
+  classObj: Class;
+  quarter: Quarter;
+  info?: PresentationSheetInfo;
+}): string {
+  const { students, records, classObj, quarter, info } = params;
+  const academicYear = info?.academicYear?.trim() || `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
+  const titleText = `Sub-Criteria Breakdown - ${classObj.name} (Q${quarter} ${academicYear})`;
+
+  // 30 Columns: A..AD
+  const headers = [
+    'No.',
+    "Student's Name",
+    'Group',
+    'Content Accuracy (/10)',
+    'Organization (/5)',
+    'Visual Design (/5)',
+    'Creativity (/5)',
+    'PPT Presentation Total (/25)',
+    'Duration Time Mgmt (/10)',
+    'Equal Participation (/5)',
+    'Cooperation (/5)',
+    'Group Coordination (/5)',
+    'Teamwork Total (/15)',
+    'Confidence (/5)',
+    'Communication (/5)',
+    'Voice Clarity (/5)',
+    'Body Language (/5)',
+    'Pres. Skills Total (/20)',
+    'Answer Accuracy (/10)',
+    'Explanation (/5)',
+    'Critical Thinking (/5)',
+    'Q&A Total (/20)',
+    'Audience Relevance (/5)',
+    'Audience Clarity (/5)',
+    'Audience Q Total (/10)',
+    'Group Score (/40)',
+    'Individual Score (/60)',
+    'Total Score (/100)',
+    'Grade',
+    'Performance'
+  ];
+
+  const colWidths = headers.map((_, idx) => ({
+    min: idx + 1,
+    max: idx + 1,
+    width: idx === 0 ? 6 : idx === 1 ? 24 : idx === 2 ? 9 : idx === 29 ? 18 : 14
+  }));
+
+  const colsXml = colWidths
+    .map(c => `    <col min="${c.min}" max="${c.max}" width="${c.width}" customWidth="1"/>`)
+    .join('\n');
+
+  const rowsXml: string[] = [];
+
+  rowsXml.push(
+    `    <row r="1" ht="28" customHeight="1">${headers
+      .map((_, i) => renderCell(`${colName(i)}1`, i === 0 ? titleText : '', 1))
+      .join('')}</row>`
+  );
+
+  rowsXml.push(
+    `    <row r="2" ht="32" customHeight="1">${headers
+      .map((h, i) => renderCell(`${colName(i)}2`, h, 2))
+      .join('')}</row>`
+  );
+
+  students.forEach((student, idx) => {
+    const r = idx + 3;
+    const isGray = idx % 2 === 1;
+    const cStyle = isGray ? 7 : 3;
+    const lStyle = isGray ? 8 : 4;
+    const subStyle = isGray ? 17 : 16;
+    const totStyle = isGray ? 9 : 5;
+
+    const rec = records.find(
+      x => x.studentId === student.id && x.classId === classObj.id && x.quarter === quarter
+    );
+    const sub = rec?.subScores;
+    const calc = getPresentationScores(rec);
+    const evaluated = hasAnyPresentationScore(rec);
+    const gradeInfo = getPresentationGrade(calc.totalScore);
+
+    const hasPptSub =
+      sub?.contentAccuracy !== undefined ||
+      sub?.organization !== undefined ||
+      sub?.visualDesign !== undefined ||
+      sub?.creativity !== undefined;
+    const hasTmwSub =
+      sub?.equalParticipation !== undefined ||
+      sub?.cooperation !== undefined ||
+      sub?.groupCoordination !== undefined;
+    const hasSkillsSub =
+      sub?.confidence !== undefined ||
+      sub?.communication !== undefined ||
+      sub?.voiceClarity !== undefined ||
+      sub?.bodyLanguage !== undefined;
+    const hasQaSub =
+      sub?.answerAccuracy !== undefined ||
+      sub?.explanation !== undefined ||
+      sub?.criticalThinking !== undefined;
+    const hasAudSub =
+      sub?.relevance !== undefined || sub?.qualityClarity !== undefined;
+
+    const pptTotalCell = hasPptSub
+      ? `<c r="H${r}" s="${subStyle}" t="n"><f>SUM(D${r}:G${r})</f><v>${calc.ppt}</v></c>`
+      : renderCell(`H${r}`, clampScore(rec?.pptPresentation, 25), subStyle);
+
+    const durTotalCell = renderCell(
+      `I${r}`,
+      sub?.timeManagement !== undefined
+        ? clampScore(sub.timeManagement, 10)
+        : clampScore(rec?.duration, 10),
+      cStyle
+    );
+
+    const tmwTotalCell = hasTmwSub
+      ? `<c r="M${r}" s="${subStyle}" t="n"><f>SUM(J${r}:L${r})</f><v>${calc.teamwork}</v></c>`
+      : renderCell(`M${r}`, clampScore(rec?.teamwork, 15), subStyle);
+
+    const skillsTotalCell = hasSkillsSub
+      ? `<c r="R${r}" s="${subStyle}" t="n"><f>SUM(N${r}:Q${r})</f><v>${calc.skills}</v></c>`
+      : renderCell(`R${r}`, clampScore(rec?.presentationSkills, 20), subStyle);
+
+    const qaTotalCell = hasQaSub
+      ? `<c r="V${r}" s="${subStyle}" t="n"><f>SUM(S${r}:U${r})</f><v>${calc.answers}</v></c>`
+      : renderCell(`V${r}`, clampScore(rec?.answers, 20), subStyle);
+
+    const audTotalCell = hasAudSub
+      ? `<c r="Y${r}" s="${subStyle}" t="n"><f>SUM(W${r}:X${r})</f><v>${calc.audienceQ}</v></c>`
+      : renderCell(`Y${r}`, clampScore(rec?.audienceQuestions, 10), subStyle);
+
+    const groupFormulaCell = `<c r="Z${r}" s="${subStyle}" t="n"><f>SUM(H${r},M${r})</f><v>${calc.groupScore}</v></c>`;
+    const indFormulaCell = `<c r="AA${r}" s="${subStyle}" t="n"><f>SUM(I${r},R${r},V${r},Y${r})</f><v>${calc.individualScore}</v></c>`;
+    const totalFormulaCell = `<c r="AB${r}" s="${totStyle}" t="n"><f>Z${r}+AA${r}</f><v>${calc.totalScore}</v></c>`;
+    const gradeFormulaCell = `<c r="AC${r}" s="${totStyle}" t="str"><f>IF(COUNT(H${r},I${r},M${r},R${r},V${r},Y${r})=0,"-",IF(AB${r}>=90,"A",IF(AB${r}>=80,"B",IF(AB${r}>=70,"C",IF(AB${r}>=60,"D",IF(AB${r}>=50,"E","F"))))))</f><v>${evaluated ? gradeInfo.grade : '-'}</v></c>`;
+    const perfFormulaCell = `<c r="AD${r}" s="${totStyle}" t="str"><f>IF(COUNT(H${r},I${r},M${r},R${r},V${r},Y${r})=0,"-",IF(AB${r}>=90,"Excellent",IF(AB${r}>=80,"Very Good",IF(AB${r}>=70,"Good",IF(AB${r}>=60,"Satisfactory",IF(AB${r}>=50,"Needs Improvement","Unsatisfactory"))))))</f><v>${evaluated ? gradeInfo.performance : '-'}</v></c>`;
+
+    const cells = [
+      renderCell(`A${r}`, student.displayNum, cStyle),
+      renderCell(`B${r}`, student.name, lStyle),
+      renderCell(`C${r}`, rec?.group ?? '', cStyle),
+      renderCell(`D${r}`, clampScore(sub?.contentAccuracy, 10), cStyle),
+      renderCell(`E${r}`, clampScore(sub?.organization, 5), cStyle),
+      renderCell(`F${r}`, clampScore(sub?.visualDesign, 5), cStyle),
+      renderCell(`G${r}`, clampScore(sub?.creativity, 5), cStyle),
+      pptTotalCell,
+      durTotalCell,
+      renderCell(`J${r}`, clampScore(sub?.equalParticipation, 5), cStyle),
+      renderCell(`K${r}`, clampScore(sub?.cooperation, 5), cStyle),
+      renderCell(`L${r}`, clampScore(sub?.groupCoordination, 5), cStyle),
+      tmwTotalCell,
+      renderCell(`N${r}`, clampScore(sub?.confidence, 5), cStyle),
+      renderCell(`O${r}`, clampScore(sub?.communication, 5), cStyle),
+      renderCell(`P${r}`, clampScore(sub?.voiceClarity, 5), cStyle),
+      renderCell(`Q${r}`, clampScore(sub?.bodyLanguage, 5), cStyle),
+      skillsTotalCell,
+      renderCell(`S${r}`, clampScore(sub?.answerAccuracy, 10), cStyle),
+      renderCell(`T${r}`, clampScore(sub?.explanation, 5), cStyle),
+      renderCell(`U${r}`, clampScore(sub?.criticalThinking, 5), cStyle),
+      qaTotalCell,
+      renderCell(`W${r}`, clampScore(sub?.relevance, 5), cStyle),
+      renderCell(`X${r}`, clampScore(sub?.qualityClarity, 5), cStyle),
+      audTotalCell,
+      groupFormulaCell,
+      indFormulaCell,
+      totalFormulaCell,
+      gradeFormulaCell,
+      perfFormulaCell
+    ].join('');
+
+    rowsXml.push(`    <row r="${r}" ht="22" customHeight="1">${cells}</row>`);
+  });
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView workbookViewId="0">
+      <pane ySplit="2" xSplit="3" topLeftCell="D3" activePane="bottomRight" state="frozen"/>
     </sheetView>
   </sheetViews>
   <sheetFormatPr defaultRowHeight="22"/>
@@ -1913,14 +2202,180 @@ ${colsXml}
 ${rowsXml.join('\n')}
   </sheetData>
   <mergeCells count="1">
-    <mergeCell ref="A1:I1"/>
+    <mergeCell ref="A1:AD1"/>
   </mergeCells>
   <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
 </worksheet>`;
+}
 
-  const zipBuffer = buildMultiSheetExcelArchive(
-    [{ name: `Q${quarter} Presentation`, xml: worksheetXml }],
-    PRESENTATION_STYLES_XML
+function buildPresentationRubricAndScaleWorksheetXml(params: {
+  students: (Student & { displayNum: number })[];
+  records: PresentationRecord[];
+  classObj: Class;
+  quarter: Quarter;
+}): string {
+  const { students, records, classObj, quarter } = params;
+  const rowsXml: string[] = [];
+  let rowIdx = 1;
+
+  // Section 1: Rubric Table
+  rowsXml.push(
+    `    <row r="${rowIdx}" ht="28" customHeight="1">${[0, 1, 2, 3]
+      .map(i => renderCell(`${colName(i)}${rowIdx}`, i === 0 ? 'Presentation Assessment Rubric (100 Points)' : '', 1))
+      .join('')}</row>`
   );
+  rowIdx++;
+
+  const rubricHeaders = ['Criterion', 'Type', 'Sub-Criterion / Description', 'Max Points'];
+  rowsXml.push(
+    `    <row r="${rowIdx}" ht="24" customHeight="1">${rubricHeaders
+      .map((h, i) => renderCell(`${colName(i)}${rowIdx}`, h, 2))
+      .join('')}</row>`
+  );
+  rowIdx++;
+
+  PRESENTATION_RUBRIC.forEach(c => {
+    c.subCriteria.forEach((sub, sIdx) => {
+      const st = sIdx % 2 === 1 ? 7 : 3;
+      const lSt = sIdx % 2 === 1 ? 8 : 4;
+      rowsXml.push(
+        `    <row r="${rowIdx}" ht="20" customHeight="1">${renderCell(
+          `A${rowIdx}`,
+          `${c.number}. ${c.label} (${c.max})`,
+          lSt
+        )}${renderCell(
+          `B${rowIdx}`,
+          c.category === 'group' ? 'Group' : 'Individual',
+          st
+        )}${renderCell(`C${rowIdx}`, sub.label, lSt)}${renderCell(`D${rowIdx}`, sub.max, st)}</row>`
+      );
+      rowIdx++;
+    });
+  });
+
+  rowsXml.push(
+    `    <row r="${rowIdx}" ht="22" customHeight="1">${renderCell(`A${rowIdx}`, 'Total Maximum Score', 5)}${renderCell(`B${rowIdx}`, '', 5)}${renderCell(`C${rowIdx}`, 'Group (40) + Individual (60)', 5)}${renderCell(`D${rowIdx}`, 100, 5)}</row>`
+  );
+  rowIdx += 2;
+
+  // Section 2: Grading Scale
+  rowsXml.push(
+    `    <row r="${rowIdx}" ht="26" customHeight="1">${[0, 1, 2, 3]
+      .map(i => renderCell(`${colName(i)}${rowIdx}`, i === 0 ? 'Grading Scale' : '', 15))
+      .join('')}</row>`
+  );
+  rowIdx++;
+
+  const scaleHeaders = ['Score Range', 'Grade', 'Performance Level', ''];
+  rowsXml.push(
+    `    <row r="${rowIdx}" ht="22" customHeight="1">${scaleHeaders
+      .map((h, i) => renderCell(`${colName(i)}${rowIdx}`, h, 2))
+      .join('')}</row>`
+  );
+  rowIdx++;
+
+  PRESENTATION_GRADE_SCALE.forEach((band, idx) => {
+    const st = idx % 2 === 1 ? 7 : 3;
+    const lSt = idx % 2 === 1 ? 8 : 4;
+    rowsXml.push(
+      `    <row r="${rowIdx}" ht="20" customHeight="1">${renderCell(`A${rowIdx}`, `${band.min}–${band.max}`, st)}${renderCell(`B${rowIdx}`, band.grade, st)}${renderCell(`C${rowIdx}`, band.performance, lSt)}${renderCell(`D${rowIdx}`, '', st)}</row>`
+    );
+    rowIdx++;
+  });
+
+  rowIdx += 1;
+
+  // Section 3: Group Score Summary (without duplication)
+  const groupsMap = new Map<
+    string,
+    { members: number; pptSum: number; tmwSum: number; totalSum: number }
+  >();
+  students.forEach(s => {
+    const rec = records.find(
+      x => x.studentId === s.id && x.classId === classObj.id && x.quarter === quarter
+    );
+    const grp = rec?.group?.trim();
+    if (!grp) return;
+    const scores = getPresentationScores(rec);
+    const prev = groupsMap.get(grp) || { members: 0, pptSum: 0, tmwSum: 0, totalSum: 0 };
+    groupsMap.set(grp, {
+      members: prev.members + 1,
+      pptSum: prev.pptSum + scores.ppt,
+      tmwSum: prev.tmwSum + scores.teamwork,
+      totalSum: prev.totalSum + scores.totalScore
+    });
+  });
+
+  if (groupsMap.size > 0) {
+    rowsXml.push(
+      `    <row r="${rowIdx}" ht="26" customHeight="1">${[0, 1, 2, 3]
+        .map(i => renderCell(`${colName(i)}${rowIdx}`, i === 0 ? 'Group Score Summary' : '', 13))
+        .join('')}</row>`
+    );
+    rowIdx++;
+    const grpHeaders = ['Group', 'Members', 'Avg Group Score (/40)', 'Avg Total Score (/100)'];
+    rowsXml.push(
+      `    <row r="${rowIdx}" ht="22" customHeight="1">${grpHeaders
+        .map((h, i) => renderCell(`${colName(i)}${rowIdx}`, h, 2))
+        .join('')}</row>`
+    );
+    rowIdx++;
+
+    Array.from(groupsMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+      .forEach(([grp, data], idx) => {
+        const st = idx % 2 === 1 ? 7 : 3;
+        const avgGroup = Math.round(((data.pptSum + data.tmwSum) / data.members) * 10) / 10;
+        const avgTotal = Math.round((data.totalSum / data.members) * 10) / 10;
+        rowsXml.push(
+          `    <row r="${rowIdx}" ht="20" customHeight="1">${renderCell(`A${rowIdx}`, grp, st)}${renderCell(`B${rowIdx}`, data.members, st)}${renderCell(`C${rowIdx}`, avgGroup, st)}${renderCell(`D${rowIdx}`, avgTotal, st)}</row>`
+        );
+        rowIdx++;
+      });
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetFormatPr defaultRowHeight="20"/>
+  <cols>
+    <col min="1" max="1" width="28" customWidth="1"/>
+    <col min="2" max="2" width="14" customWidth="1"/>
+    <col min="3" max="3" width="44" customWidth="1"/>
+    <col min="4" max="4" width="22" customWidth="1"/>
+  </cols>
+  <sheetData>
+${rowsXml.join('\n')}
+  </sheetData>
+  <mergeCells count="1">
+    <mergeCell ref="A1:D1"/>
+  </mergeCells>
+  <pageSetup orientation="portrait" paperSize="9" fitToWidth="1" fitToHeight="0"/>
+</worksheet>`;
+}
+
+/**
+ * Exports a complete 3-sheet styled Excel workbook for Presentation Assessment:
+ * 1. Presentation Assessment (Group + Individual scores, Total /100, Grade, Performance, live formulas)
+ * 2. Sub-Criteria Breakdown (all 16 sub-criteria + criterion sums + grades)
+ * 3. Rubric & Grading Scale (weights, A–F scale, and group summary)
+ */
+export const exportPresentationEvaluation = (params: {
+  students: (Student & { displayNum: number })[];
+  records: PresentationRecord[];
+  classObj: Class;
+  quarter: Quarter;
+  info?: PresentationSheetInfo;
+}) => {
+  const { classObj, quarter } = params;
+  const cleanClassName = classObj.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `${cleanClassName}_Q${quarter}_Presentation_Assessment.xlsx`;
+
+  const sheets = [
+    { name: 'Presentation Assessment', xml: buildPresentationMainWorksheetXml(params) },
+    { name: 'Sub-Criteria Breakdown', xml: buildPresentationSubCriteriaWorksheetXml(params) },
+    { name: 'Rubric & Grading Scale', xml: buildPresentationRubricAndScaleWorksheetXml(params) }
+  ];
+
+  const zipBuffer = buildMultiSheetExcelArchive(sheets, PRESENTATION_STYLES_XML);
   downloadExcelBlob(zipBuffer, filename);
 };

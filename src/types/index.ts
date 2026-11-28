@@ -184,16 +184,46 @@ export interface QuarterSheetInfo {
   subject?: string;
 }
 
+export interface PresentationSubScores {
+  // 1. PPT Presentation (25 pts)
+  contentAccuracy?: number;     // max 10
+  organization?: number;        // max 5
+  visualDesign?: number;        // max 5
+  creativity?: number;          // max 5
+  // 2. Presentation Duration (10 pts)
+  timeManagement?: number;      // max 10
+  // 3. Teamwork (15 pts)
+  equalParticipation?: number;  // max 5
+  cooperation?: number;         // max 5
+  groupCoordination?: number;   // max 5
+  // 4. Presentation Skills (20 pts)
+  confidence?: number;          // max 5
+  communication?: number;       // max 5
+  voiceClarity?: number;        // max 5
+  bodyLanguage?: number;        // max 5
+  // 5. Questions & Answers (20 pts)
+  answerAccuracy?: number;      // max 10
+  explanation?: number;         // max 5
+  criticalThinking?: number;    // max 5
+  // 6. Audience Questions (10 pts)
+  relevance?: number;           // max 5
+  qualityClarity?: number;      // max 5
+}
+
 export interface PresentationRecord {
-  id: string; // `${studentId}-${quarter}`
+  id: string; // `${classId}-${quarter}-${studentId}`
   studentId: string;
   classId: string;
   quarter: Quarter;
   group?: string;
-  pptPresentation?: number;
-  duration?: number;
-  teamwork?: number;
-  answers?: number;
+  // Criterion totals (max: 25, 10, 15, 20, 20, 10 => Total 100)
+  pptPresentation?: number;     // Group criterion (max 25)
+  duration?: number;            // Individual criterion (max 10)
+  teamwork?: number;            // Group criterion (max 15)
+  presentationSkills?: number;  // Individual criterion (max 20)
+  answers?: number;             // Individual criterion: Questions & Answers (max 20)
+  audienceQuestions?: number;   // Individual criterion: Audience Questions (max 10)
+  subScores?: PresentationSubScores;
   questions?: string;
 }
 
@@ -207,11 +237,14 @@ export interface PresentationSheetInfo {
   teacherName?: string;
   subject?: string;
   presentationMode?: 'group' | 'individual';
+  groups?: string[];
   maxScores?: {
     ppt: number;
     duration: number;
     teamwork: number;
+    presentationSkills?: number;
     answers: number;
+    audienceQuestions?: number;
   };
 }
 
