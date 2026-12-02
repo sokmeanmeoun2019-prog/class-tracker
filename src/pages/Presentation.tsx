@@ -31,6 +31,7 @@ import {
 } from '../types';
 import { getClassRoster } from '../utils/calculations';
 import { exportPresentationEvaluation } from '../utils/export';
+import { exportPresentationAssessmentPdf } from '../utils/pdfExport';
 import {
   PRESENTATION_RUBRIC,
   PRESENTATION_GRADE_SCALE,
@@ -83,7 +84,7 @@ const Presentation = () => {
   const classes = useMemo(
     () =>
       state.classes.filter(
-        c => !c.isDeleted && (!state.currentYearId || c.academicYearId === state.currentYearId)
+        c => !state.currentYearId || c.academicYearId === state.currentYearId
       ),
     [state.classes, state.currentYearId]
   );
@@ -124,6 +125,7 @@ const Presentation = () => {
   const [draftInfo, setDraftInfo] = useState<PresentationSheetInfo | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const loadedSheetKeyRef = useRef<string>('');
@@ -280,7 +282,7 @@ const Presentation = () => {
       if (q) {
         const matchesName =
           s.name.toLowerCase().includes(q) ||
-          (s.khmerName && s.khmerName.toLowerCase().includes(q)) ||
+          (s.nameKhmer && s.nameKhmer.toLowerCase().includes(q)) ||
           grp.toLowerCase().includes(q);
         if (!matchesName) return false;
       }
@@ -633,6 +635,27 @@ const Presentation = () => {
     });
   };
 
+  const handleExportPdf = async () => {
+    if (!activeClass || isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      await exportPresentationAssessmentPdf({
+        students: rosterStudents,
+        records: Object.values(draftRecords),
+        classObj: activeClass,
+        quarter: selectedQuarter,
+        info: activeInfo
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        message: `Failed to export PDF: ${err instanceof Error ? err.message : 'Unknown error'}`
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !activeClass) return;
@@ -926,6 +949,17 @@ const Presentation = () => {
           >
             <Download className="w-4 h-4" />
             Export Excel
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={isExportingPdf}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 text-white rounded-lg text-sm font-semibold hover:bg-rose-700 disabled:opacity-60 shadow-sm transition-colors"
+            title={`Download Quarter ${selectedQuarter} Presentation Assessment as PDF`}
+          >
+            <Download className="w-4 h-4" />
+            {isExportingPdf ? 'Generating PDF...' : 'Export PDF'}
           </button>
         </div>
       </div>
@@ -1428,8 +1462,8 @@ const Presentation = () => {
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="font-medium text-slate-900">{student.name}</div>
-                        {student.khmerName && (
-                          <div className="text-xs text-slate-500">{student.khmerName}</div>
+                        {student.nameKhmer && (
+                          <div className="text-xs text-slate-500">{student.nameKhmer}</div>
                         )}
                       </td>
                       <td className="py-2 px-2 text-center">
@@ -1565,7 +1599,7 @@ const Presentation = () => {
       {activeRubricStudent && (
         <StudentRubricModal
           studentName={activeRubricStudent.name}
-          studentKhmerName={activeRubricStudent.khmerName}
+          studentKhmerName={activeRubricStudent.nameKhmer}
           record={buildRecord(activeRubricStudent.id, {})}
           isGroupSyncEnabled={presentationMode === 'group' && syncGroupScores}
           allGroups={allGroups}

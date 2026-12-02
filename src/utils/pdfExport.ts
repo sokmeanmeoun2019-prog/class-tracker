@@ -1,6 +1,15 @@
-import { Class, GradingSettings, ParticipationRecord, Quarter, ScoreRecord, Student } from '../types';
+import { Class, GradingSettings, ParticipationRecord, PresentationRecord, PresentationSheetInfo, Quarter, ScoreRecord, Student } from '../types';
 import { getStudentQuarterTotal } from './calculations';
 import { drawWisLogoOnCanvas } from './export';
+import {
+  PRESENTATION_GRADE_SCALE,
+  CRITERION_MAX_MAP,
+  clampScore,
+  getPresentationScores,
+  hasAnyPresentationScore,
+  getPresentationGrade,
+  formatScoreNumber
+} from './presentationRubric';
 
 interface PdfPageImage {
   jpegBytes: Uint8Array;
@@ -583,6 +592,608 @@ export async function exportQuarterScoreSheetPdf(params: {
   const filename = cleanClassName
     ? `Quarter_${quarter}_Score_List_${cleanClassName}.pdf`
     : `Quarter_${quarter}_Score_List.pdf`;
+
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 2500);
+}
+
+function wrapCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  font: string
+): string[] {
+  if (!text.trim()) return [];
+  ctx.font = font;
+  const paragraphs = text.split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const clean = para.trim();
+    if (!clean) {
+      lines.push('');
+      continue;
+    }
+    const words = clean.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) lines.push(current);
+        // Handle extremely long unbroken token safely
+        if (ctx.measureText(word).width > maxWidth) {
+          let slice = '';
+          for (const ch of word) {
+            if (ctx.measureText(slice + ch).width > maxWidth && slice) {
+              lines.push(slice);
+              slice = ch;
+            } else {
+              slice += ch;
+            }
+          }
+          current = slice;
+        } else {
+          current = word;
+        }
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
+}
+
+const GRADE_PDF_COLORS: Record<string, { bg: string; text: string }> = {
+  A: { bg: '#D1FAE5', text: '#065F46' },
+  B: { bg: '#DBEAFE', text: '#1E40AF' },
+  C: { bg: '#E0E7FF', text: '#3730A3' },
+  D: { bg: '#FEF3C7', text: '#92400E' },
+  E: { bg: '#FFEDD5', text: '#9A3412' },
+  F: { bg: '#FFE4E6', text: '#9F1239' }
+};
+
+/**
+ * Generates and automatically downloads an A4 Landscape PDF report for Presentation Assessment,
+ * including school branding, Group & Individual subtotals, all 6 criteria, grades, performance,
+ * Q&A notes, multi-page pagination, and grading scale footer.
+ */
+export async function exportPresentationAssessmentPdf(params: {
+  students: (Student & { displayNum: number })[];
+  records: PresentationRecord[];
+  classObj: Class;
+  quarter: Quarter;
+  info?: PresentationSheetInfo;
+}): Promise<void> {
+  const { students, records, classObj, quarter, info } = params;
+
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      // Proceed cleanly even if font readiness check rejects
+    }
+  }
+
+  const CANVAS_W = 2338; // 200 DPI A4 Landscape
+  const CANVAS_H = 1654;
+  const MARGIN_X = 64;
+  const TABLE_W = CANVAS_W - MARGIN_X * 2; // 2210
+
+  const academicYear =
+    info?.academicYear?.trim() || `${new Date().getFullYear() - 1}-${new Date().getFullYear()}`;
+  const titleText =
+    info?.title?.trim() || `Presentation Assessment - ${classObj.name} (${academicYear})`;
+
+  const colDefs = [
+    { label: 'No.', w: 58, align: 'center' as const, group: 'info' as const },
+    { label: "Student's Name", w: 300, align: 'left' as const, group: 'info' as const },
+    { label: 'Group', w: 92, align: 'center' as const, group: 'info' as const },
+    { label: 'PPT (/25)', w: 105, align: 'center' as const, group: 'group' as const },
+    { label: 'Team (/15)', w: 105, align: 'center' as const, group: 'group' as const },
+    { label: 'Group (/40)', w: 118, align: 'center' as const, group: 'groupTotal' as const },
+    { label: 'Dur. (/10)', w: 102, align: 'center' as const, group: 'ind' as const },
+    { label: 'Skills (/20)', w: 105, align: 'center' as const, group: 'ind' as const },
+    { label: 'Q&A (/20)', w: 102, align: 'center' as const, group: 'ind' as const },
+    { label: 'Aud. Q (/10)', w: 108, align: 'center' as const, group: 'ind' as const },
+    { label: 'Indiv. (/60)', w: 118, align: 'center' as const, group: 'indTotal' as const },
+    { label: 'Total (/100)', w: 120, align: 'center' as const, group: 'finalTotal' as const },
+    { label: 'Grade', w: 82, align: 'center' as const, group: 'final' as const },
+    { label: 'Performance', w: 185, align: 'center' as const, group: 'final' as const },
+    { label: 'Questions / Notes', w: 510, align: 'left' as const, group: 'final' as const }
+  ];
+  // Verify exact sum = 2210 = TABLE_W
+
+  const recMap = new Map<string, PresentationRecord>();
+  records.forEach(r => {
+    if (r.classId === classObj.id && r.quarter === quarter) {
+      recMap.set(r.studentId, r);
+    }
+  });
+
+  // Compute summary stats across class
+  let evaluatedCount = 0;
+  let totalSum = 0;
+  let highestScore = 0;
+  students.forEach(s => {
+    const r = recMap.get(s.id);
+    if (hasAnyPresentationScore(r)) {
+      const calc = getPresentationScores(r);
+      evaluatedCount += 1;
+      totalSum += calc.totalScore;
+      if (calc.totalScore > highestScore) highestScore = calc.totalScore;
+    }
+  });
+  const avgScore = evaluatedCount > 0 ? totalSum / evaluatedCount : 0;
+
+  // Measure wrapped Q&A rows & prepare row heights
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  const notesFont = `normal 19px ${KHMER_FONT_STACK}`;
+  const notesColW = colDefs[14].w - 20;
+
+  interface PreparedRow {
+    student: Student & { displayNum: number };
+    rec?: PresentationRecord;
+    notesLines: string[];
+    rowH: number;
+  }
+
+  const preparedRows: PreparedRow[] = students.map(student => {
+    const rec = recMap.get(student.id);
+    const notes = rec?.questions?.trim() || '';
+    const notesLines = mCtx ? wrapCanvasText(mCtx, notes, notesColW, notesFont) : notes ? [notes] : [];
+    const hasKhmer = Boolean(student.nameKhmer && student.nameKhmer.trim());
+    const minTextH = hasKhmer ? 58 : 44;
+    const notesH = notesLines.length > 0 ? notesLines.length * 24 + 16 : minTextH;
+    return {
+      student,
+      rec,
+      notesLines,
+      rowH: Math.max(minTextH, notesH)
+    };
+  });
+
+  // Split into A4 Landscape pages cleanly
+  const HEADER_BLOCK_H = 188;
+  const TABLE_HEADER_H = 82; // 38 super header + 44 column header
+  const FOOTER_H = 74;
+  const TABLE_TOP_Y = HEADER_BLOCK_H;
+  const MAX_BODY_Y = CANVAS_H - FOOTER_H;
+
+  const chunks: PreparedRow[][] = [];
+  let currentChunk: PreparedRow[] = [];
+  let currentY = TABLE_TOP_Y + TABLE_HEADER_H;
+
+  for (const row of preparedRows) {
+    if (currentChunk.length > 0 && currentY + row.rowH > MAX_BODY_Y) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentY = TABLE_TOP_Y + TABLE_HEADER_H;
+    }
+    currentChunk.push(row);
+    currentY += row.rowH;
+  }
+  if (currentChunk.length > 0 || chunks.length === 0) {
+    chunks.push(currentChunk);
+  }
+
+  const pdfPages: PdfPageImage[] = [];
+  const totalPages = chunks.length;
+
+  for (let pageIdx = 0; pageIdx < chunks.length; pageIdx++) {
+    const pageRows = chunks[pageIdx];
+    const canvas = document.createElement('canvas');
+    canvas.width = CANVAS_W;
+    canvas.height = CANVAS_H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Unable to initialize canvas context for PDF export.');
+
+    // White background
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+    // Logo
+    await drawWisLogoOnCanvas(ctx, MARGIN_X, 34, 122, 122);
+
+    // Title & Metadata next to logo
+    const titleX = MARGIN_X + 146;
+    ctx.fillStyle = '#0F172A';
+    drawFitText(ctx, titleText, titleX, 66, 1340, 'bold', 34, LATIN_FONT_STACK, 'left');
+
+    ctx.fillStyle = '#475569';
+    const metaLine = [
+      `Class: ${classObj.name}`,
+      `Quarter ${quarter}`,
+      `Mode: ${info?.presentationMode === 'individual' ? 'Individual' : 'Group + Individual'}`,
+      `Campus: ${info?.campus || '—'}`,
+      `Academic Year: ${academicYear}`,
+      `Teacher: ${info?.teacherName || '—'}`,
+      `Subject: ${info?.subject || '—'}`
+    ].join('   •   ');
+    drawFitText(ctx, metaLine, titleX, 114, 1480, 'normal', 20, LATIN_FONT_STACK, 'left');
+
+    // Summary Pills on Top Right
+    const summaryBoxW = 540;
+    const summaryBoxX = CANVAS_W - MARGIN_X - summaryBoxW;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.lineWidth = 1.8;
+    ctx.fillRect(summaryBoxX, 42, summaryBoxW, 102);
+    ctx.strokeRect(summaryBoxX, 42, summaryBoxW, 102);
+
+    ctx.fillStyle = '#334155';
+    drawFitText(ctx, 'Evaluated', summaryBoxX + 90, 68, 160, 'bold', 18, LATIN_FONT_STACK, 'center');
+    drawFitText(ctx, 'Class Average', summaryBoxX + 270, 68, 160, 'bold', 18, LATIN_FONT_STACK, 'center');
+    drawFitText(ctx, 'Highest Score', summaryBoxX + 450, 68, 160, 'bold', 18, LATIN_FONT_STACK, 'center');
+
+    ctx.fillStyle = '#0F172A';
+    drawFitText(
+      ctx,
+      `${evaluatedCount} / ${students.length}`,
+      summaryBoxX + 90,
+      110,
+      160,
+      'bold',
+      26,
+      LATIN_FONT_STACK,
+      'center'
+    );
+    ctx.fillStyle = '#4338CA';
+    drawFitText(
+      ctx,
+      `${avgScore.toFixed(1)} / 100`,
+      summaryBoxX + 270,
+      110,
+      160,
+      'bold',
+      26,
+      LATIN_FONT_STACK,
+      'center'
+    );
+    ctx.fillStyle = '#047857';
+    drawFitText(
+      ctx,
+      `${formatScoreNumber(highestScore)} / 100`,
+      summaryBoxX + 450,
+      110,
+      160,
+      'bold',
+      26,
+      LATIN_FONT_STACK,
+      'center'
+    );
+
+    // Table Super Header Band (y = TABLE_TOP_Y .. TABLE_TOP_Y + 38)
+    const SUPER_H = 38;
+    const SUB_H = 44;
+    const infoW = colDefs[0].w + colDefs[1].w + colDefs[2].w;
+    const grpW = colDefs[3].w + colDefs[4].w + colDefs[5].w;
+    const indW = colDefs[6].w + colDefs[7].w + colDefs[8].w + colDefs[9].w + colDefs[10].w;
+    const finW = colDefs[11].w + colDefs[12].w + colDefs[13].w + colDefs[14].w;
+
+    const bands = [
+      { label: 'STUDENT & GROUP INFO', w: infoW, bg: '#1E293B' },
+      { label: 'GROUP ASSESSMENT (40 PTS)', w: grpW, bg: '#1D4ED8' },
+      { label: 'INDIVIDUAL ASSESSMENT (60 PTS)', w: indW, bg: '#0F766E' },
+      { label: 'FINAL EVALUATION (100 PTS)', w: finW, bg: '#4338CA' }
+    ];
+
+    let bx = MARGIN_X;
+    for (const band of bands) {
+      ctx.fillStyle = band.bg;
+      ctx.fillRect(bx, TABLE_TOP_Y, band.w, SUPER_H);
+      ctx.fillStyle = '#FFFFFF';
+      drawFitText(
+        ctx,
+        band.label,
+        bx + band.w / 2,
+        TABLE_TOP_Y + SUPER_H / 2,
+        band.w - 14,
+        'bold',
+        18,
+        LATIN_FONT_STACK,
+        'center'
+      );
+      bx += band.w;
+    }
+
+    // Table Sub-Header Row (y = TABLE_TOP_Y + SUPER_H)
+    const subHeaderY = TABLE_TOP_Y + SUPER_H;
+    let cx = MARGIN_X;
+    for (const col of colDefs) {
+      ctx.fillStyle =
+        col.group === 'groupTotal'
+          ? '#DBEAFE'
+          : col.group === 'indTotal'
+            ? '#CCFBF1'
+            : col.group === 'finalTotal'
+              ? '#E0E7FF'
+              : '#E2E8F0';
+      ctx.fillRect(cx, subHeaderY, col.w, SUB_H);
+
+      ctx.fillStyle = '#0F172A';
+      drawFitText(
+        ctx,
+        col.label,
+        col.align === 'left' ? cx + 10 : cx + col.w / 2,
+        subHeaderY + SUB_H / 2,
+        col.w - 14,
+        'bold',
+        18,
+        LATIN_FONT_STACK,
+        col.align
+      );
+      cx += col.w;
+    }
+
+    // Body Rows
+    let rowY = TABLE_TOP_Y + TABLE_HEADER_H;
+    for (let rIdx = 0; rIdx < pageRows.length; rIdx++) {
+      const { student, rec, notesLines, rowH } = pageRows[rIdx];
+      const isGray = rIdx % 2 === 1;
+      const baseBg = isGray ? '#F3F4F6' : '#FFFFFF';
+      const calc = getPresentationScores(rec);
+      const evaluated = hasAnyPresentationScore(rec);
+      const gradeInfo = getPresentationGrade(calc.totalScore);
+
+      let rx = MARGIN_X;
+      const midY = rowY + rowH / 2;
+
+      const drawCellBgAndValue = (
+        colIdx: number,
+        text: string,
+        opts?: { bg?: string; color?: string; bold?: boolean; badge?: { bg: string; color: string } }
+      ) => {
+        const col = colDefs[colIdx];
+        ctx.fillStyle = opts?.bg || baseBg;
+        ctx.fillRect(rx, rowY, col.w, rowH);
+
+        if (opts?.badge) {
+          const bw = col.w - 18;
+          const bh = Math.min(34, rowH - 10);
+          ctx.fillStyle = opts.badge.bg;
+          ctx.fillRect(rx + 9, midY - bh / 2, bw, bh);
+          ctx.fillStyle = opts.badge.color;
+          drawFitText(
+            ctx,
+            text,
+            rx + col.w / 2,
+            midY,
+            bw - 6,
+            'bold',
+            20,
+            LATIN_FONT_STACK,
+            'center'
+          );
+        } else if (text !== '') {
+          ctx.fillStyle = opts?.color || '#111827';
+          drawFitText(
+            ctx,
+            text,
+            col.align === 'left' ? rx + 10 : rx + col.w / 2,
+            midY,
+            col.w - 16,
+            opts?.bold ? 'bold' : 'normal',
+            20,
+            LATIN_FONT_STACK,
+            col.align
+          );
+        }
+        rx += col.w;
+      };
+
+      const pptVal = clampScore(rec?.pptPresentation, CRITERION_MAX_MAP.pptPresentation);
+      const tmwVal = clampScore(rec?.teamwork, CRITERION_MAX_MAP.teamwork);
+      const durVal = clampScore(rec?.duration, CRITERION_MAX_MAP.duration);
+      const skillVal = clampScore(rec?.presentationSkills, CRITERION_MAX_MAP.presentationSkills);
+      const ansVal = clampScore(rec?.answers, CRITERION_MAX_MAP.answers);
+      const audVal = clampScore(rec?.audienceQuestions, CRITERION_MAX_MAP.audienceQuestions);
+
+      // 0: No.
+      drawCellBgAndValue(0, String(student.displayNum), { color: '#475569', bold: true });
+
+      // 1: Student's Name (English + Khmer subline if present)
+      {
+        const col = colDefs[1];
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(rx, rowY, col.w, rowH);
+        if (student.nameKhmer && student.nameKhmer.trim()) {
+          ctx.fillStyle = '#0F172A';
+          drawFitText(ctx, student.name, rx + 10, midY - 12, col.w - 18, 'bold', 20, LATIN_FONT_STACK, 'left');
+          ctx.fillStyle = '#475569';
+          drawFitText(
+            ctx,
+            student.nameKhmer.trim(),
+            rx + 10,
+            midY + 13,
+            col.w - 18,
+            'normal',
+            18,
+            KHMER_FONT_STACK,
+            'left'
+          );
+        } else {
+          ctx.fillStyle = '#0F172A';
+          drawFitText(ctx, student.name, rx + 10, midY, col.w - 18, 'bold', 20, LATIN_FONT_STACK, 'left');
+        }
+        rx += col.w;
+      }
+
+      // 2: Group
+      drawCellBgAndValue(2, rec?.group?.trim() || '—', { color: '#334155' });
+      // 3: PPT
+      drawCellBgAndValue(3, pptVal !== undefined ? formatScoreNumber(pptVal) : '—');
+      // 4: Teamwork
+      drawCellBgAndValue(4, tmwVal !== undefined ? formatScoreNumber(tmwVal) : '—');
+      // 5: Group Subtotal
+      drawCellBgAndValue(5, formatScoreNumber(calc.groupScore), {
+        bg: isGray ? '#DBEAFE' : '#EFF6FF',
+        color: '#1E3A8A',
+        bold: true
+      });
+      // 6: Duration
+      drawCellBgAndValue(6, durVal !== undefined ? formatScoreNumber(durVal) : '—');
+      // 7: Presentation Skills
+      drawCellBgAndValue(7, skillVal !== undefined ? formatScoreNumber(skillVal) : '—');
+      // 8: Q&A
+      drawCellBgAndValue(8, ansVal !== undefined ? formatScoreNumber(ansVal) : '—');
+      // 9: Audience Q
+      drawCellBgAndValue(9, audVal !== undefined ? formatScoreNumber(audVal) : '—');
+      // 10: Individual Subtotal
+      drawCellBgAndValue(10, formatScoreNumber(calc.individualScore), {
+        bg: isGray ? '#CCFBF1' : '#F0FDFA',
+        color: '#115E59',
+        bold: true
+      });
+      // 11: Total Score
+      drawCellBgAndValue(11, formatScoreNumber(calc.totalScore), {
+        bg: isGray ? '#E0E7FF' : '#EEF2FF',
+        color: '#312E81',
+        bold: true
+      });
+      // 12: Grade badge
+      drawCellBgAndValue(
+        12,
+        evaluated ? gradeInfo.grade : '—',
+        evaluated
+          ? { badge: GRADE_PDF_COLORS[gradeInfo.grade] || { bg: '#E2E8F0', color: '#0F172A' } }
+          : { color: '#94A3B8' }
+      );
+      // 13: Performance
+      drawCellBgAndValue(13, evaluated ? gradeInfo.performance : '—', {
+        color: evaluated ? '#1E293B' : '#94A3B8',
+        bold: evaluated
+      });
+
+      // 14: Questions / Notes (multi-line wrapped)
+      {
+        const col = colDefs[14];
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(rx, rowY, col.w, rowH);
+        if (notesLines.length > 0) {
+          ctx.fillStyle = '#334155';
+          ctx.font = notesFont;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const blockH = notesLines.length * 24;
+          const startLineY = rowY + (rowH - blockH) / 2 + 12;
+          notesLines.forEach((line, lIdx) => {
+            ctx.fillText(line, rx + 10, startLineY + lIdx * 24, col.w - 18);
+          });
+        } else {
+          ctx.fillStyle = '#94A3B8';
+          drawFitText(ctx, '—', rx + 10, midY, col.w - 18, 'normal', 19, LATIN_FONT_STACK, 'left');
+        }
+        rx += col.w;
+      }
+
+      rowY += rowH;
+    }
+
+    // Crisp Grid Lines
+    const tableBottomY = rowY;
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 1.2;
+
+    // Horizontal lines
+    ctx.beginPath();
+    ctx.moveTo(MARGIN_X, TABLE_TOP_Y);
+    ctx.lineTo(MARGIN_X + TABLE_W, TABLE_TOP_Y);
+    ctx.moveTo(MARGIN_X, subHeaderY);
+    ctx.lineTo(MARGIN_X + TABLE_W, subHeaderY);
+    ctx.moveTo(MARGIN_X, TABLE_TOP_Y + TABLE_HEADER_H);
+    ctx.lineTo(MARGIN_X + TABLE_W, TABLE_TOP_Y + TABLE_HEADER_H);
+
+    let lineY = TABLE_TOP_Y + TABLE_HEADER_H;
+    for (const row of pageRows) {
+      lineY += row.rowH;
+      ctx.moveTo(MARGIN_X, lineY);
+      ctx.lineTo(MARGIN_X + TABLE_W, lineY);
+    }
+    ctx.stroke();
+
+    // Vertical lines
+    ctx.beginPath();
+    let vx = MARGIN_X;
+    for (let cIdx = 0; cIdx < colDefs.length; cIdx++) {
+      const startY =
+        cIdx === 0 || cIdx === 3 || cIdx === 6 || cIdx === 11 ? TABLE_TOP_Y : subHeaderY;
+      ctx.moveTo(vx, startY);
+      ctx.lineTo(vx, tableBottomY);
+      vx += colDefs[cIdx].w;
+    }
+    ctx.moveTo(MARGIN_X + TABLE_W, TABLE_TOP_Y);
+    ctx.lineTo(MARGIN_X + TABLE_W, tableBottomY);
+    ctx.stroke();
+
+    // Outer table border
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2.2;
+    ctx.strokeRect(MARGIN_X, TABLE_TOP_Y, TABLE_W, tableBottomY - TABLE_TOP_Y);
+
+    // Footer: Grading Scale Legend & Page Number
+    const footerY = CANVAS_H - 36;
+    const scaleSummary = PRESENTATION_GRADE_SCALE.map(
+      b => `${b.grade} (${b.min}–${b.max}: ${b.performance})`
+    ).join('   |   ');
+    ctx.fillStyle = '#475569';
+    drawFitText(
+      ctx,
+      `Grading Scale: ${scaleSummary}`,
+      MARGIN_X,
+      footerY,
+      1720,
+      'normal',
+      17,
+      LATIN_FONT_STACK,
+      'left'
+    );
+    drawFitText(
+      ctx,
+      `${classObj.name} — Q${quarter} Presentation Assessment (Page ${pageIdx + 1} of ${totalPages})`,
+      CANVAS_W - MARGIN_X,
+      footerY,
+      540,
+      'bold',
+      17,
+      LATIN_FONT_STACK,
+      'right'
+    );
+
+    const jpegBytes = await new Promise<Uint8Array>((resolve, reject) => {
+      canvas.toBlob(
+        async blob => {
+          if (!blob) {
+            reject(new Error('Failed to render Presentation PDF page'));
+            return;
+          }
+          const buf = await blob.arrayBuffer();
+          resolve(new Uint8Array(buf));
+        },
+        'image/jpeg',
+        0.95
+      );
+    });
+
+    pdfPages.push({
+      jpegBytes,
+      width: CANVAS_W,
+      height: CANVAS_H
+    });
+  }
+
+  const pdfBytes = buildPdfFromJpegPages(pdfPages);
+  const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+
+  const cleanClassName = classObj.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `${cleanClassName}_Q${quarter}_Presentation_Assessment.pdf`;
 
   const a = document.createElement('a');
   a.href = url;
