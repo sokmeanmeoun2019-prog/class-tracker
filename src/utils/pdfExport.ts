@@ -649,13 +649,13 @@ function wrapCanvasText(
   return lines;
 }
 
-const GRADE_PDF_COLORS: Record<string, { bg: string; text: string }> = {
-  A: { bg: '#D1FAE5', text: '#065F46' },
-  B: { bg: '#DBEAFE', text: '#1E40AF' },
-  C: { bg: '#E0E7FF', text: '#3730A3' },
-  D: { bg: '#FEF3C7', text: '#92400E' },
-  E: { bg: '#FFEDD5', text: '#9A3412' },
-  F: { bg: '#FFE4E6', text: '#9F1239' }
+const GRADE_PDF_COLORS: Record<string, { bg: string; color: string }> = {
+  A: { bg: '#D1FAE5', color: '#065F46' },
+  B: { bg: '#DBEAFE', color: '#1E40AF' },
+  C: { bg: '#E0E7FF', color: '#3730A3' },
+  D: { bg: '#FEF3C7', color: '#92400E' },
+  E: { bg: '#FFEDD5', color: '#9A3412' },
+  F: { bg: '#FFE4E6', color: '#9F1239' }
 };
 
 /**
