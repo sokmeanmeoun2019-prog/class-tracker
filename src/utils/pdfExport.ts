@@ -201,15 +201,41 @@ export async function exportQuarterScoreSheetPdf(params: {
   const HDR_ROW1_H = 88;
   const HDR_ROW2_H = 44;
   const DATA_ROW_H = 52;
-  const TABLE_START_Y = MARGIN_Y + HEADER_BLOCK_H;
-  const DATA_START_Y = TABLE_START_Y + HDR_ROW1_H + HDR_ROW2_H;
-  const AVAILABLE_DATA_H = CANVAS_H - MARGIN_Y - 30 - DATA_START_Y;
-  const ROWS_PER_PAGE = Math.max(1, Math.floor(AVAILABLE_DATA_H / DATA_ROW_H));
+  const firstPageDataStartY = MARGIN_Y + HEADER_BLOCK_H + HDR_ROW1_H + HDR_ROW2_H;
+  const nextPageDataStartY = MARGIN_Y + HDR_ROW1_H + HDR_ROW2_H;
+  const rowsOnFirstPage = Math.max(
+    1,
+    Math.floor((CANVAS_H - MARGIN_Y - 30 - firstPageDataStartY) / DATA_ROW_H)
+  );
+  const rowsOnNextPages = Math.max(
+    1,
+    Math.floor((CANVAS_H - MARGIN_Y - 30 - nextPageDataStartY) / DATA_ROW_H)
+  );
 
-  const totalPages = Math.max(1, Math.ceil(students.length / ROWS_PER_PAGE));
+  const pageChunks: { startIndex: number; students: (Student & { displayNum: number })[] }[] = [];
+  if (students.length === 0) {
+    pageChunks.push({ startIndex: 0, students: [] });
+  } else {
+    let cursor = 0;
+    while (cursor < students.length) {
+      const limit = pageChunks.length === 0 ? rowsOnFirstPage : rowsOnNextPages;
+      pageChunks.push({
+        startIndex: cursor,
+        students: students.slice(cursor, cursor + limit)
+      });
+      cursor += limit;
+    }
+  }
+
+  const totalPages = pageChunks.length;
   const pdfPages: PdfPageImage[] = [];
 
   for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
+    const chunk = pageChunks[pageIdx];
+    const isFirstPage = pageIdx === 0;
+    const TABLE_START_Y = isFirstPage ? MARGIN_Y + HEADER_BLOCK_H : MARGIN_Y;
+    const DATA_START_Y = TABLE_START_Y + HDR_ROW1_H + HDR_ROW2_H;
+
     const canvas = document.createElement('canvas');
     canvas.width = CANVAS_W;
     canvas.height = CANVAS_H;
@@ -220,95 +246,97 @@ export async function exportQuarterScoreSheetPdf(params: {
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-    // 1. Top-Left School Logo & Bilingual Branding (12pt, proportioned to match text below)
-    await drawWisLogoOnCanvas(ctx, MARGIN_X + 74, MARGIN_Y - 6, 192, 204);
+    // 1 & 2. School Logo, Letterhead, Black Banner & Metadata — first page only
+    if (isFirstPage) {
+      await drawWisLogoOnCanvas(ctx, MARGIN_X + 74, MARGIN_Y - 6, 192, 204);
 
-    ctx.fillStyle = '#000000';
-    drawFitText(
-      ctx,
-      'សាលាវ៉េស្ទើនអន្តរជាតិ',
-      MARGIN_X + 170,
-      MARGIN_Y + 216,
-      380,
-      'normal',
-      FONT_12PT,
-      KHMER_MUOL_FONT_STACK,
-      'center'
-    );
-    drawFitText(
-      ctx,
-      "Registrar's Office",
-      MARGIN_X + 170,
-      MARGIN_Y + 250,
-      340,
-      'bold',
-      FONT_12PT,
-      LATIN_FONT_STACK,
-      'center'
-    );
-    drawFitText(
-      ctx,
-      'STD',
-      MARGIN_X + 170,
-      MARGIN_Y + 282,
-      180,
-      'bold',
-      FONT_12PT,
-      LATIN_FONT_STACK,
-      'center'
-    );
+      ctx.fillStyle = '#000000';
+      drawFitText(
+        ctx,
+        'សាលាវ៉េស្ទើនអន្តរជាតិ',
+        MARGIN_X + 170,
+        MARGIN_Y + 216,
+        380,
+        'normal',
+        FONT_12PT,
+        KHMER_MUOL_FONT_STACK,
+        'center'
+      );
+      drawFitText(
+        ctx,
+        "Registrar's Office",
+        MARGIN_X + 170,
+        MARGIN_Y + 250,
+        340,
+        'bold',
+        FONT_12PT,
+        LATIN_FONT_STACK,
+        'center'
+      );
+      drawFitText(
+        ctx,
+        'STD',
+        MARGIN_X + 170,
+        MARGIN_Y + 282,
+        180,
+        'bold',
+        FONT_12PT,
+        LATIN_FONT_STACK,
+        'center'
+      );
 
-    // 2. Top-Right Black Banner & Metadata (12pt)
-    const bannerX = CANVAS_W - MARGIN_X - 920;
-    const bannerW = 920;
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(bannerX, MARGIN_Y + 42, bannerW, 52);
+      // 2. Top-Right Black Banner & Metadata (12pt)
+      const bannerX = CANVAS_W - MARGIN_X - 920;
+      const bannerW = 920;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(bannerX, MARGIN_Y + 42, bannerW, 52);
 
-    ctx.fillStyle = '#FFFFFF';
-    const khmerBannerPart = 'តារាងសម្រង់ពិន្ទុ';
-    const englishBannerPart = ' / Score List';
-    ctx.font = `normal ${FONT_12PT}px ${KHMER_MUOL_FONT_STACK}`;
-    const khmerBannerW = ctx.measureText(khmerBannerPart).width;
-    ctx.font = `bold ${FONT_12PT}px ${LATIN_FONT_STACK}`;
-    const englishBannerW = ctx.measureText(englishBannerPart).width;
-    const totalBannerTextW = khmerBannerW + englishBannerW;
-    const bannerStartX = bannerX + (bannerW - totalBannerTextW) / 2;
-    const bannerMidY = MARGIN_Y + 68;
+      ctx.fillStyle = '#FFFFFF';
+      const khmerBannerPart = 'តារាងសម្រង់ពិន្ទុ';
+      const englishBannerPart = ' / Score List';
+      ctx.font = `normal ${FONT_12PT}px ${KHMER_MUOL_FONT_STACK}`;
+      const khmerBannerW = ctx.measureText(khmerBannerPart).width;
+      ctx.font = `bold ${FONT_12PT}px ${LATIN_FONT_STACK}`;
+      const englishBannerW = ctx.measureText(englishBannerPart).width;
+      const totalBannerTextW = khmerBannerW + englishBannerW;
+      const bannerStartX = bannerX + (bannerW - totalBannerTextW) / 2;
+      const bannerMidY = MARGIN_Y + 68;
 
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.font = `normal ${FONT_12PT}px ${KHMER_MUOL_FONT_STACK}`;
-    ctx.fillText(khmerBannerPart, bannerStartX, bannerMidY);
-    ctx.font = `bold ${FONT_12PT}px ${LATIN_FONT_STACK}`;
-    ctx.fillText(englishBannerPart, bannerStartX + khmerBannerW, bannerMidY);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = `normal ${FONT_12PT}px ${KHMER_MUOL_FONT_STACK}`;
+      ctx.fillText(khmerBannerPart, bannerStartX, bannerMidY);
+      ctx.font = `bold ${FONT_12PT}px ${LATIN_FONT_STACK}`;
+      ctx.fillText(englishBannerPart, bannerStartX + khmerBannerW, bannerMidY);
 
-    ctx.fillStyle = '#111827';
-    const metaLabelX = bannerX;
-    const metaValX = bannerX + 245;
+      ctx.fillStyle = '#111827';
+      const metaLabelX = bannerX;
+      const metaValX = bannerX + 245;
 
-    // Teacher Name
-    drawFitText(ctx, 'Teacher Name', metaLabelX, MARGIN_Y + 128, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
-    drawFitText(ctx, teacherName || '', metaValX, MARGIN_Y + 128, 660, 'bold', FONT_12PT, KHMER_FONT_STACK, 'left');
+      // Teacher Name
+      drawFitText(ctx, 'Teacher Name', metaLabelX, MARGIN_Y + 128, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
+      drawFitText(ctx, teacherName || '', metaValX, MARGIN_Y + 128, 660, 'bold', FONT_12PT, KHMER_FONT_STACK, 'left');
 
-    // Subject
-    drawFitText(ctx, 'Subject', metaLabelX, MARGIN_Y + 170, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
-    drawFitText(ctx, subject || '', metaValX, MARGIN_Y + 170, 660, 'bold', FONT_12PT, KHMER_FONT_STACK, 'left');
+      // Subject
+      drawFitText(ctx, 'Subject', metaLabelX, MARGIN_Y + 170, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
+      drawFitText(ctx, subject || '', metaValX, MARGIN_Y + 170, 660, 'bold', FONT_12PT, KHMER_FONT_STACK, 'left');
 
-    // Grade & Quarter
-    drawFitText(ctx, 'Grade', metaLabelX, MARGIN_Y + 212, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
-    drawFitText(ctx, classObj.name, metaValX + 75, MARGIN_Y + 212, 210, 'bold', FONT_12PT, LATIN_FONT_STACK, 'center');
-    drawFitText(ctx, 'For :', bannerX + 520, MARGIN_Y + 212, 110, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
-    drawFitText(
-      ctx,
-      `Quarter ${quarter}`,
-      bannerX + 630,
-      MARGIN_Y + 212,
-      280,
-      'bold',
-      FONT_12PT,
-      LATIN_FONT_STACK,
-      'left'
-    );
+      // Grade & Quarter
+      drawFitText(ctx, 'Grade', metaLabelX, MARGIN_Y + 212, 235, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
+      drawFitText(ctx, classObj.name, metaValX + 75, MARGIN_Y + 212, 210, 'bold', FONT_12PT, LATIN_FONT_STACK, 'center');
+      drawFitText(ctx, 'For :', bannerX + 520, MARGIN_Y + 212, 110, 'bold', FONT_12PT, LATIN_FONT_STACK, 'left');
+      drawFitText(
+        ctx,
+        `Quarter ${quarter}`,
+        bannerX + 630,
+        MARGIN_Y + 212,
+        280,
+        'bold',
+        FONT_12PT,
+        LATIN_FONT_STACK,
+        'left'
+      );
+    }
 
     // 3. Table Header Backgrounds (#F3F4F6)
     ctx.fillStyle = '#F3F4F6';
@@ -425,10 +453,10 @@ export async function exportQuarterScoreSheetPdf(params: {
     }
 
     // 4. Student Rows with Alternating White (#FFFFFF) / Light Gray (#F2F2F2) at 12pt
-    const pageStudents = students.slice(pageIdx * ROWS_PER_PAGE, (pageIdx + 1) * ROWS_PER_PAGE);
+    const pageStudents = chunk.students;
 
     pageStudents.forEach((student, localIdx) => {
-      const globalIdx = pageIdx * ROWS_PER_PAGE + localIdx;
+      const globalIdx = chunk.startIndex + localIdx;
       const rowY = DATA_START_Y + localIdx * DATA_ROW_H;
       const midY = rowY + DATA_ROW_H / 2;
 
